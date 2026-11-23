@@ -118,9 +118,10 @@ export default function SerialPanel({
     const unsub = window.serial.onData((line) => {
       lastDataRef.current = Date.now();
       const ts = new Date().toISOString();
-      // Filter out high-frequency real-time status packets (<...>) from console state
-      // to prevent re-rendering SerialPanel 5 times every second on Pi 4
-      if (!line.startsWith('<')) {
+      // Hide routine <Idle|...> spam, but ALWAYS show lines with Pn: so manual
+      // '?' checks are visible (previously looked like "nothing" in console).
+      const hasPnInLine = /\|Pn:/i.test(line);
+      if (!line.startsWith('<') || hasPnInLine) {
         setConsoleLines((prev) => [...prev, `[RECE] ${ts} ${line}`].slice(-200));
       }
 
@@ -146,7 +147,7 @@ export default function SerialPanel({
         }
       }
 
-      // Direct un-failable switch & alarm detection
+      // Direct switch & alarm detection
       const hasPn = /\|?pn:/i.test(line);
       const hasAlarm = /alarm/i.test(line);
 
@@ -157,7 +158,8 @@ export default function SerialPanel({
       if (hasPn) {
         xHit = /pn:[A-Za-z]*X/i.test(line);
         yHit = /pn:[A-Za-z]*Y/i.test(line);
-        zHit = /pn:[A-Za-z]*Z/i.test(line) || /pn:[A-Za-z]*P/i.test(line);
+        // Z limit only — do NOT treat Pn:P (probe) as Z home
+        zHit = /pn:[A-Za-z]*Z/i.test(line);
 
         setEndstops({ x: xHit, y: yHit, z: zHit });
 
@@ -165,32 +167,26 @@ export default function SerialPanel({
         latestGrblStatusRef.current.yTriggered = yHit;
         latestGrblStatusRef.current.zTriggered = zHit;
       } else if (line.startsWith('<')) {
-        // Status response without Pn: means all limit switches are open
+        // Status without Pn: → all limit switches open
         setEndstops({ x: false, y: false, z: false });
         latestGrblStatusRef.current.xTriggered = false;
         latestGrblStatusRef.current.yTriggered = false;
         latestGrblStatusRef.current.zTriggered = false;
       }
 
-      // ── INSTANT ZERO-LATENCY HALT ON SWITCH CONTACT (BYPASS ALARM) ──────
-      // Hard limits are disabled ($21=0) so GRBL never enters ALARM:1 state.
-      // The instant Pn: reports that the active homing axis switch is touched,
-      // send Jog Cancel (\x85) & Soft Halt (\x18) IMMEDIATELY over UART
-      // so stepper motor halts before skipping magnetic poles!
+      // First Pn: for the active homing axis → cancel seek immediately, then pull-off
       if (activeHomingAxisRef.current) {
         const curAxis = activeHomingAxisRef.current;
         const isHit = (curAxis === 'X' && xHit) ||
                       (curAxis === 'Y' && yHit) ||
-                      (curAxis === 'Z' && zHit) ||
-                      hasAlarm;
-
+                      (curAxis === 'Z' && zHit);
         if (isHit && !homingHitDetectedRef.current) {
           homingHitDetectedRef.current = true;
+          activeHomingAxisRef.current = null;
           try {
             if (window.serial?.write) {
-              window.serial.write('\x85\x18');
-            } else if (window.serial?.writeLine) {
-              window.serial.writeLine('\x18');
+              window.serial.write('\x85');
+              window.serial.write('\x85');
             }
           } catch (e) {
             console.error('Instant halt write failed:', e);
@@ -250,344 +246,236 @@ export default function SerialPanel({
     if (!window.serial?.writeLine) return;
     isHomingAbortRef.current = false;
     setIsHoming(true);
-    setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Starting Guided 3-Axis Auto-Homing (Z -> X -> Y)...`].slice(-500));
+    setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Starting Auto-Homing (Z -> X -> Y): smooth seek, first Pn:, pull-off 10mm...`].slice(-500));
 
-    // Helper: waits for physical move duration + verifies GRBL reports 'Idle'
-    const waitForMotionComplete = async (distMm, feedMmMin = 250, maxWaitMs = 15000) => {
-      // 1. Mandatory wait for the physical travel time (motors cannot move faster than physics!)
-      const moveDurationMs = Math.ceil((distMm / (feedMmMin / 60)) * 1000) + 500;
-      await new Promise(r => setTimeout(r, moveDurationMs));
+    // Smooth seek feeds + pull-off (under FluidNC max rates)
+    const HOME_Z_SEEK = 250;
+    const HOME_Z_PULL = 200;
+    const HOME_X_SEEK = 500;
+    const HOME_X_PULL = 470;
+    const HOME_Y_SEEK = 380;
+    const HOME_Y_PULL = 350;
+    const PULL_MM = 10;
 
-      // 2. Invalidate status so a stale 'Idle' from before the move cannot cause premature return
-      latestGrblStatusRef.current.state = 'Busy';
+    const delay = (ms) => new Promise(r => setTimeout(r, ms));
 
-      // 3. Poll '?' until GRBL explicitly returns 'Idle'
+    const queryStatus = async () => {
+      if (window.serial?.write) await window.serial.write('?');
+      else await window.serial.writeLine('?');
+      await delay(60);
+    };
+
+    const waitForIdle = async (maxWaitMs = 8000) => {
       const start = Date.now();
       while (Date.now() - start < maxWaitMs) {
         if (isHomingAbortRef.current) throw new Error("Homing cancelled by operator");
         if (!isConnectedRef.current) throw new Error("Disconnected during homing");
-        if (window.serial?.write) await window.serial.write('?');
-        else await window.serial.writeLine('?');
-        await new Promise(r => setTimeout(r, 120));
-        if (latestGrblStatusRef.current.state === 'Idle') return true;
+        await queryStatus();
+        const st = String(latestGrblStatusRef.current.state || '');
+        if (/^idle$/i.test(st)) return true;
+        if (/alarm/i.test(st)) {
+          await window.serial.writeLine('$X');
+          await delay(120);
+        }
       }
+      return false;
+    };
+
+    const waitForMotionComplete = async (distMm, feedMmMin = 250, maxWaitMs = 12000) => {
+      const moveDurationMs = Math.ceil((Math.abs(distMm) / (feedMmMin / 60)) * 1000) + 400;
+      await delay(moveDurationMs);
+      latestGrblStatusRef.current.state = 'Busy';
+      await waitForIdle(maxWaitMs);
       return true;
     };
 
-    // Helper: ensures GRBL is out of Alarm and ready for motion commands
-    const ensureUnlockedAndIdle = async (maxAttempts = 4) => {
+    const ensureUnlockedAndIdle = async (maxAttempts = 5) => {
       for (let i = 0; i < maxAttempts; i++) {
-        await window.serial.writeLine(fw.unlock); // '$X'
-        await new Promise(r => setTimeout(r, 150));
-        if (window.serial?.write) await window.serial.write('?');
-        else await window.serial.writeLine('?');
-        await new Promise(r => setTimeout(r, 100));
-        if (latestGrblStatusRef.current.state === 'Idle') return true;
+        await window.serial.writeLine('$20=0');
+        await delay(25);
+        await window.serial.writeLine('$21=0');
+        await delay(25);
+        await window.serial.writeLine('$X');
+        await delay(100);
+        await queryStatus();
+        if (/^idle$/i.test(String(latestGrblStatusRef.current.state || ''))) return true;
       }
-      await window.serial.writeLine(fw.unlock);
-      await new Promise(r => setTimeout(r, 150));
       latestGrblStatusRef.current.state = 'Idle';
       return true;
+    };
+
+    /** Cancel seek only — NEVER send '~' (that resumes into the switch). */
+    const cancelSeek = async () => {
+      activeHomingAxisRef.current = null;
+      try {
+        if (window.serial?.write) {
+          await window.serial.write('\x85');
+          await delay(50);
+          await window.serial.write('\x85');
+        }
+      } catch {}
+      await delay(200);
+      await ensureUnlockedAndIdle();
+      await waitForIdle(4000);
+    };
+
+    const isAxisTriggered = (axis) => {
+      const s = latestGrblStatusRef.current;
+      if (axis === 'Z') return !!s.zTriggered;
+      if (axis === 'X') return !!s.xTriggered;
+      if (axis === 'Y') return !!s.yTriggered;
+      return false;
+    };
+
+    /**
+     * Smooth seek toward limit. Stop on FIRST Pn: (instant cancel in serial listener),
+     * then pull-off — no multi-poll confirm delay.
+     */
+    const smoothSeekUntilPn = async (axis, seekMm, seekFeed, timeoutMs = 180000) => {
+      homingHitDetectedRef.current = false;
+      activeHomingAxisRef.current = axis;
+
+      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} ${axis}: smooth seek @ ${seekFeed} mm/min — stop on first Pn:${axis}`].slice(-500));
+
+      await window.serial.writeLine(`$J=G91 ${axis}${seekMm} F${seekFeed}`);
+
+      const t0 = Date.now();
+      while (Date.now() - t0 < timeoutMs) {
+        if (isHomingAbortRef.current) {
+          await cancelSeek();
+          throw new Error("Homing cancelled by operator");
+        }
+        if (!isConnectedRef.current) throw new Error("Disconnected during homing");
+
+        await queryStatus();
+
+        // Instant halt latch OR first Pn: in this poll
+        if (homingHitDetectedRef.current || isAxisTriggered(axis)) {
+          setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} ${axis}: first Pn:${axis} — stop & pull off`].slice(-500));
+          homingHitDetectedRef.current = true;
+          await cancelSeek();
+          return true;
+        }
+      }
+
+      await cancelSeek();
+      return false;
+    };
+
+    /**
+     * Immediately pull 10mm OFF the switch (opposite of seek). One clean move.
+     */
+    const pullOffImmediate = async (axis, pullFeed) => {
+      activeHomingAxisRef.current = null;
+      await ensureUnlockedAndIdle();
+
+      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} ${axis}: pull-off +${PULL_MM} mm`].slice(-500));
+
+      await window.serial.writeLine('G91');
+      await delay(40);
+      await window.serial.writeLine(`G1 ${axis}${PULL_MM} F${pullFeed}`);
+      await waitForMotionComplete(PULL_MM, pullFeed, 12000);
+      await window.serial.writeLine('G90');
+      await delay(40);
+      await queryStatus();
+
+      if (!isAxisTriggered(axis)) {
+        setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} ${axis}: clear of switch (Pn: off)`].slice(-500));
+        return true;
+      }
+
+      // Still on switch → try reverse once (Direction Invert mismatch)
+      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} ${axis}: still ON — trying reverse pull`].slice(-500));
+      await ensureUnlockedAndIdle();
+      await window.serial.writeLine('G91');
+      await delay(40);
+      await window.serial.writeLine(`G1 ${axis}-${PULL_MM} F${pullFeed}`);
+      await waitForMotionComplete(PULL_MM, pullFeed, 12000);
+      await window.serial.writeLine('G90');
+      await queryStatus();
+
+      const cleared = !isAxisTriggered(axis);
+      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} ${axis}: switch ${cleared ? 'OFF' : 'STILL ON'}`].slice(-500));
+      return cleared;
+    };
+
+    /**
+     * One axis: smooth seek → first Pn: → cancel → pull off 10mm. Never re-seek into switch.
+     */
+    const homeOneAxis = async ({ axis, phaseLabel, seekMm, seekFeed, pullFeed }) => {
+      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} ${phaseLabel}`].slice(-500));
+      await ensureUnlockedAndIdle();
+
+      activeHomingAxisRef.current = null;
+      homingHitDetectedRef.current = false;
+      if (axis === 'Z') latestGrblStatusRef.current.zTriggered = false;
+      if (axis === 'X') latestGrblStatusRef.current.xTriggered = false;
+      if (axis === 'Y') latestGrblStatusRef.current.yTriggered = false;
+
+      await queryStatus();
+      await delay(80);
+
+      if (isAxisTriggered(axis)) {
+        setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} ${axis}: already on switch — pull-off only`].slice(-500));
+        await cancelSeek();
+      } else {
+        const hit = await smoothSeekUntilPn(axis, seekMm, seekFeed);
+        if (!hit) throw new Error(`${axis} limit not reached — check Direction Invert if moving away from switch`);
+      }
+
+      const cleared = await pullOffImmediate(axis, pullFeed);
+      if (!cleared) throw new Error(`${axis} pull-off failed — check Direction Invert`);
+      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} ${axis}: done (1 touch + ${PULL_MM}mm pull-off)`].slice(-500));
     };
 
     try {
-      // 0a. First ensure machine is unlocked from any previous alarm
       await ensureUnlockedAndIdle();
-
-      // 0b. Keep hard limits DISABLED ($21=0) so homing completely bypasses the GRBL Alarm state!
       await window.serial.writeLine('$21=0');
-      await new Promise(r => setTimeout(r, 150));
+      await delay(120);
       await ensureUnlockedAndIdle();
 
-      // Pause background 200ms timer so only the active seek loop queries '?'
       window.pauseSerialPolling = true;
 
-      // ==========================================
-      // PHASE 1: Z AXIS HOMING & LIFT
-      // ==========================================
-      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} [1/3] Homing Z Axis...`].slice(-500));
+      // Z → X → Y: smooth seek, first Pn:, immediate 10mm pull-off (no re-hit)
+      await homeOneAxis({
+        axis: 'Z',
+        phaseLabel: '[1/3] Homing Z...',
+        seekMm: -1000,
+        seekFeed: HOME_Z_SEEK,
+        pullFeed: HOME_Z_PULL,
+      });
 
-      await ensureUnlockedAndIdle();
-      latestGrblStatusRef.current.zTriggered = false;
-      latestGrblStatusRef.current.state = 'Idle';
-      homingHitDetectedRef.current = false;
-      activeHomingAxisRef.current = null;
+      await homeOneAxis({
+        axis: 'X',
+        phaseLabel: '[2/3] Homing X...',
+        seekMm: -2000,
+        seekFeed: HOME_X_SEEK,
+        pullFeed: HOME_X_PULL,
+      });
 
-      if (window.serial?.write) await window.serial.write('?');
-      else await window.serial.writeLine('?');
-      await new Promise(r => setTimeout(r, 200));
+      await homeOneAxis({
+        axis: 'Y',
+        phaseLabel: '[3/3] Homing Y...',
+        seekMm: -2000,
+        seekFeed: HOME_Y_SEEK,
+        pullFeed: HOME_Y_PULL,
+      });
 
-      if (!latestGrblStatusRef.current.zTriggered) {
-        setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Moving Z down towards limit switch at 200 mm/min...`].slice(-500));
-        activeHomingAxisRef.current = 'Z';
-        homingHitDetectedRef.current = false;
-        latestGrblStatusRef.current.zTriggered = false;
-        await window.serial.writeLine('$J=G91 Z-300 F200');
-        await new Promise(r => setTimeout(r, 80));
-
-        const startTimeZ = Date.now();
-        let hitZ = false;
-        while (!hitZ && (Date.now() - startTimeZ < 120000)) {
-          if (isHomingAbortRef.current) throw new Error("Homing cancelled by operator");
-          if (!isConnectedRef.current) throw new Error("Disconnected during homing");
-          if (homingHitDetectedRef.current || latestGrblStatusRef.current.zTriggered) {
-            hitZ = true;
-            break;
-          }
-          if (window.serial?.write) await window.serial.write('?');
-          else await window.serial.writeLine('?');
-          await new Promise(r => setTimeout(r, 35));
-        }
-
-        activeHomingAxisRef.current = null;
-        homingHitDetectedRef.current = false;
-        if (!hitZ) throw new Error("Z limit switch not reached within 120s search time");
-
-        setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Z limit switch triggered cleanly. Motion halted.`].slice(-500));
-        await new Promise(r => setTimeout(r, 750));
-
-        // Unlock GRBL ($X) so it can accept normal motion
-        await ensureUnlockedAndIdle();
-      } else {
-        setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Z limit switch already pressed, lifting...`].slice(-500));
-        await ensureUnlockedAndIdle();
-      }
-
-      // Lift Z up by 10mm away from switch at 250 mm/min
-      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Lifting Z upward 10mm away from switch...`].slice(-500));
-      await window.serial.writeLine(fw.unlock);
-      await new Promise(r => setTimeout(r, 80));
-      await window.serial.writeLine(fw.relMode); // G91
-      await new Promise(r => setTimeout(r, 80));
-      await window.serial.writeLine('G1 Z10 F250');
-
-      // Wait until GRBL physically finishes the Z lift and reports Idle!
-      await waitForMotionComplete(10, 250, 5000);
-      await window.serial.writeLine(fw.absMode); // G90
-      await new Promise(r => setTimeout(r, 100));
-
-      // Extra verification: if Z switch is still contacted, lift an additional 5mm
-      if (window.serial?.write) await window.serial.write('?');
-      else await window.serial.writeLine('?');
-      await new Promise(r => setTimeout(r, 120));
-      if (latestGrblStatusRef.current.zTriggered) {
-        setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Z switch still contacted, lifting additional 5mm...`].slice(-500));
-        await window.serial.writeLine(fw.relMode);
-        await new Promise(r => setTimeout(r, 80));
-        await window.serial.writeLine('G1 Z5 F200');
-        await waitForMotionComplete(5, 200, 3000);
-        await window.serial.writeLine(fw.absMode);
-        await new Promise(r => setTimeout(r, 100));
-      }
-
-      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Z Axis Homed & Lifted 10mm.`].slice(-500));
-
-
-      // ==========================================
-      // PHASE 2: X AXIS HOMING & PULL-OFF
-      // ==========================================
-      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} [2/3] Homing X Axis...`].slice(-500));
-
-      await ensureUnlockedAndIdle();
-      latestGrblStatusRef.current.xTriggered = false;
-      latestGrblStatusRef.current.state = 'Idle';
-      homingHitDetectedRef.current = false;
-      activeHomingAxisRef.current = null;
-
-      if (window.serial?.write) await window.serial.write('?');
-      else await window.serial.writeLine('?');
-      await new Promise(r => setTimeout(r, 200));
-
-      if (!latestGrblStatusRef.current.xTriggered) {
-        setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Moving X towards limit switch at 250 mm/min...`].slice(-500));
-        activeHomingAxisRef.current = 'X';
-        homingHitDetectedRef.current = false;
-        latestGrblStatusRef.current.xTriggered = false;
-        await window.serial.writeLine('$J=G91 X-2000 F250');
-        await new Promise(r => setTimeout(r, 80));
-
-        const startTimeX = Date.now();
-        let hitX = false;
-        while (!hitX && (Date.now() - startTimeX < 120000)) {
-          if (isHomingAbortRef.current) throw new Error("Homing cancelled by operator");
-          if (!isConnectedRef.current) throw new Error("Disconnected during homing");
-          if (homingHitDetectedRef.current || latestGrblStatusRef.current.xTriggered) {
-            hitX = true;
-            break;
-          }
-          if (window.serial?.write) await window.serial.write('?');
-          else await window.serial.writeLine('?');
-          await new Promise(r => setTimeout(r, 35));
-        }
-
-        activeHomingAxisRef.current = null;
-        homingHitDetectedRef.current = false;
-        if (!hitX) throw new Error("X limit switch not reached within 120s search time");
-
-        setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} X limit switch triggered cleanly. Motion halted.`].slice(-500));
-        await new Promise(r => setTimeout(r, 750));
-
-        // Unlock GRBL ($X) so it can accept normal motion
-        await ensureUnlockedAndIdle();
-      } else {
-        setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} X limit switch already pressed, pulling off...`].slice(-500));
-        await ensureUnlockedAndIdle();
-      }
-
-      // Pull off X by 10mm in positive direction away from switch
-      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Pulling X off switch by 10mm...`].slice(-500));
-      await window.serial.writeLine(fw.unlock);
-      await new Promise(r => setTimeout(r, 80));
-      await window.serial.writeLine(fw.relMode); // G91
-      await new Promise(r => setTimeout(r, 80));
-      await window.serial.writeLine('G1 X10 F250');
-
-      // Wait until GRBL physically finishes the X pull-off!
-      await waitForMotionComplete(10, 250, 5000);
-      await window.serial.writeLine(fw.absMode); // G90
-      await new Promise(r => setTimeout(r, 100));
-
-      // Extra verification: if X switch is still contacted, pull off an additional 5mm
-      if (window.serial?.write) await window.serial.write('?');
-      else await window.serial.writeLine('?');
-      await new Promise(r => setTimeout(r, 120));
-      if (latestGrblStatusRef.current.xTriggered) {
-        setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} X switch still contacted, pulling off additional 5mm...`].slice(-500));
-        await window.serial.writeLine(fw.relMode);
-        await new Promise(r => setTimeout(r, 80));
-        await window.serial.writeLine('G1 X5 F200');
-        await waitForMotionComplete(5, 200, 3000);
-        await window.serial.writeLine(fw.absMode);
-        await new Promise(r => setTimeout(r, 100));
-      }
-
-      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} X Axis Homed & Pulled Off 10mm.`].slice(-500));
-
-
-      // ==========================================
-      // PHASE 3: Y AXIS HOMING & PULL-OFF
-      // ==========================================
-      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} [3/3] Homing Y Axis...`].slice(-500));
-
-      await ensureUnlockedAndIdle();
-      latestGrblStatusRef.current.yTriggered = false;
-      latestGrblStatusRef.current.state = 'Idle';
-      homingHitDetectedRef.current = false;
-      activeHomingAxisRef.current = null;
-
-      if (window.serial?.write) await window.serial.write('?');
-      else await window.serial.writeLine('?');
-      await new Promise(r => setTimeout(r, 200));
-
-      if (!latestGrblStatusRef.current.yTriggered) {
-        setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Moving Y towards limit switch at 180 mm/min...`].slice(-500));
-        activeHomingAxisRef.current = 'Y';
-        homingHitDetectedRef.current = false;
-        latestGrblStatusRef.current.yTriggered = false;
-        await window.serial.writeLine('$J=G91 Y-2000 F180');
-        await new Promise(r => setTimeout(r, 80));
-
-        const startTimeY = Date.now();
-        let hitY = false;
-        while (!hitY && (Date.now() - startTimeY < 120000)) {
-          if (isHomingAbortRef.current) throw new Error("Homing cancelled by operator");
-          if (!isConnectedRef.current) throw new Error("Disconnected during homing");
-          if (homingHitDetectedRef.current || latestGrblStatusRef.current.yTriggered) {
-            hitY = true;
-            break;
-          }
-          if (window.serial?.write) await window.serial.write('?');
-          else await window.serial.writeLine('?');
-          await new Promise(r => setTimeout(r, 35));
-        }
-
-        activeHomingAxisRef.current = null;
-        homingHitDetectedRef.current = false;
-        if (!hitY) throw new Error("Y limit switch not reached within 120s search time");
-
-        setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Y limit switch triggered cleanly. Motion halted.`].slice(-500));
-        await new Promise(r => setTimeout(r, 750));
-
-        // Unlock GRBL ($X) so it can accept normal motion
-        await ensureUnlockedAndIdle();
-      } else {
-        setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Y limit switch already pressed, pulling off...`].slice(-500));
-        await ensureUnlockedAndIdle();
-      }
-
-      // Pull off Y by 10mm in positive direction away from switch
-      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Pulling Y off switch by 10mm...`].slice(-500));
-      await window.serial.writeLine(fw.unlock);
-      await new Promise(r => setTimeout(r, 80));
-      await window.serial.writeLine(fw.relMode); // G91
-      await new Promise(r => setTimeout(r, 80));
-      await window.serial.writeLine('G1 Y10 F200');
-
-      // Wait until GRBL physically finishes the Y pull-off!
-      await waitForMotionComplete(10, 200, 5000);
-      await window.serial.writeLine(fw.absMode); // G90
-      await new Promise(r => setTimeout(r, 100));
-
-      // Extra verification: if Y switch is still contacted, pull off an additional 5mm
-      if (window.serial?.write) await window.serial.write('?');
-      else await window.serial.writeLine('?');
-      await new Promise(r => setTimeout(r, 120));
-      if (latestGrblStatusRef.current.yTriggered) {
-        setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Y switch still contacted, pulling off additional 5mm...`].slice(-500));
-        await window.serial.writeLine(fw.relMode);
-        await new Promise(r => setTimeout(r, 80));
-        await window.serial.writeLine('G1 Y5 F150');
-        await waitForMotionComplete(5, 150, 3000);
-        await window.serial.writeLine(fw.absMode);
-        await new Promise(r => setTimeout(r, 100));
-      }
-
-      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Y Axis Homed & Pulled Off 10mm.`].slice(-500));
-
-
-      // ==========================================
-      // FINALE: ESTABLISH ORIGIN (0, 0, 0)
-      // ==========================================
-      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Establishing Origin (0, 0, 0) at current position...`].slice(-500));
-
-      // 1. Direct firmware coordinate offset to 0 for all 3 axes
+      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Setting origin (0,0,0)...`].slice(-500));
       await window.serial.writeLine('G10 L20 P1 X0 Y0 Z0');
-      await new Promise(r => setTimeout(r, 200));
+      await delay(150);
       await window.serial.writeLine('G92 X0 Y0 Z0');
-      await new Promise(r => setTimeout(r, 150));
-
-      // 2. Direct GRBL to report Work Position (WPos) directly
+      await delay(100);
       await window.serial.writeLine('$10=0');
-      await new Promise(r => setTimeout(r, 100));
-
-      // 3. Sync app-side coordinate system immediately with current MPos
-      setOriginToCurrent();
-
-      // 4. Configure firmware acceleration and max speeds for buttery-smooth motion:
-      // $120=80, $121=50: Smooth acceleration ramping ($121=50 for quiet, resonance-free Y motion)
-      // $110=500, $111=300: Safe max travel rates (Y capped at 300 mm/min to eliminate all Y noise)
-      // $11=0.015: Smooth cornering junction deviation
-      await window.serial.writeLine('$120=80');
-      await new Promise(r => setTimeout(r, 60));
-      await window.serial.writeLine('$121=50');
-      await new Promise(r => setTimeout(r, 60));
-      await window.serial.writeLine('$110=500');
-      await new Promise(r => setTimeout(r, 60));
-      await window.serial.writeLine('$111=300');
-      await new Promise(r => setTimeout(r, 60));
-      await window.serial.writeLine('$11=0.015');
-      await new Promise(r => setTimeout(r, 60));
-
-      // 5. Return to Absolute Mode and query status
-      await window.serial.writeLine(fw.absMode); // G90
-      await new Promise(r => setTimeout(r, 150));
-      if (window.serial?.write) await window.serial.write('?');
-      else await window.serial.writeLine('?');
-      await new Promise(r => setTimeout(r, 250));
+      await delay(60);
+      await window.serial.writeLine(fw.absMode);
+      await delay(80);
+      await queryStatus();
 
       if (onMachinePositionUpdate) onMachinePositionUpdate({ x: 0, y: 0, z: 0 });
+      setOriginToCurrent();
 
-      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} All axes successfully homed! Machine ready at (0, 0, 0).`].slice(-500));
+      setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Homing complete — Z, X, Y each: 1 touch + 10mm pull-off`].slice(-500));
       if (onHomingComplete) onHomingComplete();
 
     } catch (err) {
@@ -595,6 +483,7 @@ export default function SerialPanel({
       setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} Auto-home error: ${err.message || err}`].slice(-500));
       toast.error(`Auto-home error: ${err.message || err}`);
     } finally {
+      activeHomingAxisRef.current = null;
       try { await window.serial?.writeLine('$21=0'); } catch {}
       setIsHoming(false);
       window._pollPauseCount = 0;
@@ -624,17 +513,21 @@ export default function SerialPanel({
       // Wait 3.5 seconds for Arduino Mega to boot
       await new Promise(r => setTimeout(r, 3500));
 
-      // Preset smooth motion tuning in GRBL firmware EEPROM
+      // Preset max rates / accel to match FluidNC config.yaml
       try {
-        await window.serial.writeLine('$120=80');
+        await window.serial.writeLine('$120=500');
         await new Promise(r => setTimeout(r, 60));
-        await window.serial.writeLine('$121=50');
+        await window.serial.writeLine('$121=200');
         await new Promise(r => setTimeout(r, 60));
-        await window.serial.writeLine('$110=500');
+        await window.serial.writeLine('$122=25');
         await new Promise(r => setTimeout(r, 60));
-        await window.serial.writeLine('$111=300');
+        await window.serial.writeLine('$110=6000');
         await new Promise(r => setTimeout(r, 60));
-        await window.serial.writeLine('$11=0.015');
+        await window.serial.writeLine('$111=3000');
+        await new Promise(r => setTimeout(r, 60));
+        await window.serial.writeLine('$112=1000');
+        await new Promise(r => setTimeout(r, 60));
+        await window.serial.writeLine('$11=0.01');
         await new Promise(r => setTimeout(r, 60));
       } catch {}
 

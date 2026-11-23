@@ -1036,3 +1036,89 @@ unzip -o ~/Glue-dispensing-pi.zip -d ~/Glue-dispensing
 cd ~/Glue-dispensing
 export DISPLAY=:0
 npm run dev
+
+================================================================================
+FLUIDNC MACHINE CONFIG (from config.yaml) — ESP32 DevKit / Swaja CNC
+================================================================================
+Board: ESP32 DevKit
+Stepping: RMT | pulse_us=10 | dir_delay_us=5 | idle_ms=255 | segments=12
+Kinematics: Cartesian
+shared_stepper_disable_pin: NO_PIN
+shared_stepper_reset_pin: NO_PIN
+homing_runs: 3
+start.must_home: false | check_limits: false | soft_limits (X): false
+hard_limits: false on all axes
+
+--------------------------------------------------------------------------------
+X AXIS
+--------------------------------------------------------------------------------
+Step pin:          gpio.26  (active low / invert)
+Direction pin:     gpio.27  (active low / invert)
+Disable pin:       NO_PIN
+Limit neg pin:     gpio.32  (pull-up, active low)   <-- NC/NO per wiring; currently :pu:low
+Limit pos pin:     NO_PIN
+Limit all pin:     NO_PIN
+Pull-off:          1 mm
+Steps/mm:          125
+Max rate:          6000 mm/min
+Acceleration:      500 mm/sec^2
+Max travel:        500 mm
+
+--------------------------------------------------------------------------------
+Y AXIS
+--------------------------------------------------------------------------------
+Step pin:          gpio.25  (active low / invert)
+Direction pin:     gpio.33  (active low / invert)
+Disable pin:       NO_PIN
+Limit neg pin:     gpio.21  (pull-up, active low)
+Limit pos pin:     NO_PIN
+Limit all pin:     NO_PIN
+Pull-off:          1 mm
+Steps/mm:          125
+Max rate:          3000 mm/min
+Acceleration:      200 mm/sec^2
+Max travel:        500 mm
+
+--------------------------------------------------------------------------------
+Z AXIS
+--------------------------------------------------------------------------------
+Step pin:          gpio.18  (active low / invert)
+Direction pin:     gpio.19  (active low / invert)
+Disable pin:       NO_PIN
+Limit neg pin:     gpio.22  (pull-up, active low)
+Limit pos pin:     NO_PIN
+Limit all pin:     NO_PIN
+Pull-off:          1 mm
+Steps/mm:          80
+Max rate:          1000 mm/min
+Acceleration:      25 mm/sec^2
+Max travel:        1000 mm
+
+--------------------------------------------------------------------------------
+QUICK PIN TABLE (required to run machine)
+--------------------------------------------------------------------------------
+Axis | STEP     | DIR      | LIMIT (neg)
+-----|----------|----------|-------------
+X    | gpio.26  | gpio.27  | gpio.32
+Y    | gpio.25  | gpio.33  | gpio.21
+Z    | gpio.18  | gpio.19  | gpio.22
+
+--------------------------------------------------------------------------------
+QUICK SPEED / ACCEL TABLE
+--------------------------------------------------------------------------------
+Axis | Max rate (mm/min) | Accel (mm/s^2) | Steps/mm | Travel (mm)
+-----|-------------------|----------------|----------|------------
+X    | 6000              | 500            | 125      | 500
+Y    | 3000              | 200            | 125      | 500
+Z    | 1000              | 25             | 80       | 1000
+
+--------------------------------------------------------------------------------
+APP SAFE_FEEDS TARGETS (should match / stay under above)
+--------------------------------------------------------------------------------
+travelXY: 2500 mm/min (capped by slower Y axis for diagonals)
+maxXY:    3000 mm/min (= Y max)
+maxZ:     1000 mm/min
+jog:      2000 mm/min
+dispense: 800 mm/min
+z feed:   600 mm/min
+================================================================================

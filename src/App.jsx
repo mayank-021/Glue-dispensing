@@ -1820,7 +1820,7 @@ export default function App() {
 
         if (move) {
           window.serial.writeLine(`G90`);
-          window.serial.writeLine(`G1 X${targetMachine.x.toFixed(3)} Y${targetMachine.y.toFixed(3)} F400`);
+          window.serial.writeLine(`G1 X${targetMachine.x.toFixed(3)} Y${targetMachine.y.toFixed(3)} F4000`);
 
           window.dispatchEvent(new CustomEvent('camera-auto-align-pad', {
             detail: { targetMachine, padCenter }

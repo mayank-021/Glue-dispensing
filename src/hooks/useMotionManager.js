@@ -2,21 +2,34 @@ import { useState, useEffect, useCallback } from 'react';
 import { fw } from '../lib/firmware/grblCommands.js';
 
 export function useMotionManager(payloadStatus, isEmergencyStopped) {
-  // Speeds are mm/s. At job time they are ×60 → mm/min, then clamped to SAFE_FEEDS (300 mm/min).
-  // Keep profiles ≤ 5 mm/s so Rapid never asks for more than GRBL Y max ($111=300).
-  const MAX_SPEED_MMS = 5;
+  // Speeds are mm/s. At job time they are ×60 → mm/min, then clamped to SAFE_FEEDS (maxXY=3000).
+  // FluidNC Y max 3000 mm/min → 50 mm/s; Rapid uses ~42 mm/s (2500 mm/min travel).
+  const MAX_SPEED_MMS = 50;
   
   const defaultProfiles = {
-    Rapid: { speed: 5, accel: 80, decel: 80 },
-    Soldering: { speed: 4, accel: 50, decel: 50 },
-    Calibration: { speed: 3, accel: 40, decel: 40 },
-    Homing: { speed: 3, accel: 50, decel: 50 }
+    Rapid: { speed: 42, accel: 200, decel: 200 },
+    Soldering: { speed: 15, accel: 100, decel: 100 },
+    Calibration: { speed: 10, accel: 80, decel: 80 },
+    Homing: { speed: 25, accel: 150, decel: 150 }
   };
 
   const [profiles, setProfiles] = useState(() => {
     try {
       const stored = JSON.parse(localStorage.getItem('motionProfiles'));
-      if (stored) return { ...defaultProfiles, ...stored };
+      if (stored) {
+        const merged = { ...defaultProfiles };
+        for (const name of Object.keys(defaultProfiles)) {
+          if (!stored[name]) continue;
+          merged[name] = { ...defaultProfiles[name], ...stored[name] };
+          // Migrate old Mega-era slow profiles (≤5 mm/s) up to FluidNC defaults
+          if ((Number(merged[name].speed) || 0) < defaultProfiles[name].speed * 0.5) {
+            merged[name].speed = defaultProfiles[name].speed;
+            merged[name].accel = defaultProfiles[name].accel;
+            merged[name].decel = defaultProfiles[name].decel;
+          }
+        }
+        return merged;
+      }
     } catch {
       // fallback
     }

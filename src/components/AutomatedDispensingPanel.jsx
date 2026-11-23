@@ -293,29 +293,37 @@ export default function AutomatedDispensingPanel({
     return map;
   }, [pads]);
 
-  // Active components only — drives the actual job (one outline per component)
+  // Active components only — drives the actual job (one outline per component).
+  // Size = max(CSV body, Gerber copper bbox) so large parts keep file size for glue perimeter.
   const filteredPnpComponents = useMemo(() => {
     return sideFilteredComponents
       .filter(c => !pnpExcluded.has(c.id))
       .map(c => {
         const key = String(c.id || c.componentIdentifier || '').toUpperCase();
         const gerber = gerberComponentsById.get(key);
+        const csvW = Number(c.width) || 0;
+        const csvH = Number(c.height) || 0;
         const base = {
           ...c,
           pkg: c.pkg || c.footprint,
           footprint: c.footprint || c.pkg,
           x: c.x + pnpOffsetX,
           y: (pnpFlipY ? -c.y : c.y) + pnpOffsetY,
+          sizeSource: c.sizeSource || 'estimate',
         };
-        if (gerber && gerber.padCount >= 2) {
-          const bbox = computePadsBoundingBox(gerber.memberPads);
+        if (gerber && Array.isArray(gerber.memberPads) && gerber.memberPads.length >= 1) {
+          const bbox = computePadsBoundingBox(gerber.memberPads, { purpose: 'outline' });
           if (bbox) {
+            const width = Math.max(csvW, bbox.width);
+            const height = Math.max(csvH, bbox.height);
+            const fromCsv = csvW >= bbox.width && csvH >= bbox.height && (c.sizeSource === 'csv' || c.sizeSource === 'footprint');
             return {
               ...base,
-              width: bbox.width,
-              height: bbox.height,
+              width,
+              height,
               memberPads: gerber.memberPads,
-              padCount: gerber.padCount,
+              padCount: gerber.padCount || gerber.memberPads.length,
+              sizeSource: fromCsv ? (c.sizeSource || 'csv') : (csvW > 0.05 ? 'csv+gerber' : 'gerber'),
               centerMethod: 'pnp_csv+gerber_bbox',
             };
           }
@@ -764,21 +772,26 @@ export default function AutomatedDispensingPanel({
     }
   };
 
-  // Actively commands machine to target X/Y coordinates and waits until physical arrival
-  const moveCameraToTarget = async (targetX, targetY, feed = SAFE_FEEDS.travelXY) => {
+  // Actively commands machine to target X/Y coordinates and waits until physical arrival.
+  // options.minWaitMs: never return sooner (keeps glue valve time matched to real travel).
+  // options.onTick: optional async callback each poll (e.g. keep M8 HIGH while moving).
+  const moveCameraToTarget = async (targetX, targetY, feed = SAFE_FEEDS.travelXY, options = {}) => {
+    const { minWaitMs = 0, onTick = null } = options;
     const curPos = machinePositionRef.current || { x: 0, y: 0 };
     const dist = Math.hypot(targetX - curPos.x, targetY - curPos.y);
-    const transitMs = Math.ceil((dist / (feed / 60)) * 1000);
+    const transitMs = Math.ceil((dist / Math.max(1, feed / 60)) * 1000);
+    const enforcedMin = Math.max(minWaitMs, transitMs);
 
     // Command the move (explicitly prepending G90 to ensure absolute positioning mode)
-    console.log(`[MoveCamera] G90 G1 X${targetX.toFixed(3)} Y${targetY.toFixed(3)} F${feed} (dist: ${dist.toFixed(1)}mm, est: ${(transitMs/1000).toFixed(1)}s)`);
+    console.log(`[MoveCamera] G90 G1 X${targetX.toFixed(3)} Y${targetY.toFixed(3)} F${feed} (dist: ${dist.toFixed(1)}mm, est: ${(transitMs/1000).toFixed(1)}s, minWait: ${(enforcedMin/1000).toFixed(1)}s)`);
     await window.serial.writeLine(`G90 G1 X${targetX.toFixed(3)} Y${targetY.toFixed(3)} F${feed}`);
 
-    // Wait until machine physically arrives within tolerance
+    // Wait until machine physically arrives within tolerance (and not before minWait)
     const startTime = Date.now();
-    const maxWait = transitMs + 10000;
+    const maxWait = Math.max(enforcedMin + 2000, transitMs + 10000);
     let lastPos = { ...(machinePositionRef.current || { x: 0, y: 0 }) };
     let lastChangeTime = Date.now();
+    let arrived = false;
 
     while (Date.now() - startTime < maxWait) {
       if (!isJobRunningRef.current) throw new Error("Job Aborted");
@@ -786,25 +799,45 @@ export default function AutomatedDispensingPanel({
       try {
         if (window.serial?.write) await window.serial.write('?');
       } catch {}
-      await new Promise(r => setTimeout(r, 150));
+      await new Promise(r => setTimeout(r, 120));
+
+      if (typeof onTick === 'function') {
+        try { await onTick(); } catch {}
+      }
 
       const pos = machinePositionRef.current || { x: 0, y: 0 };
       const remainingDist = Math.hypot(targetX - pos.x, targetY - pos.y);
+      const elapsed = Date.now() - startTime;
 
-      // Within 0.15mm of target component center
+      // Within 0.15mm of target
       if (remainingDist < 0.15) {
-        break;
+        arrived = true;
+        if (elapsed >= enforcedMin) break;
+        continue; // arrived early — keep waiting so glue-ON time matches edge travel
       }
 
       // Check if machine is still actively traveling
       if (Math.hypot(pos.x - lastPos.x, pos.y - lastPos.y) > 0.04) {
         lastPos = { ...pos };
         lastChangeTime = Date.now();
-      } else if (Date.now() - startTime > 1200 && Date.now() - lastChangeTime > 1500 && remainingDist < 0.5) {
-        // Motion settled
-        break;
+      } else if (elapsed > 1200 && Date.now() - lastChangeTime > 1500 && remainingDist < 0.5) {
+        arrived = true;
+        if (elapsed >= enforcedMin) break;
       }
     }
+    // Final enforce: if position feedback lied, still hold for kinematic time
+    const left = enforcedMin - (Date.now() - startTime);
+    if (left > 0) {
+      const holdEnd = Date.now() + left;
+      while (Date.now() < holdEnd) {
+        if (!isJobRunningRef.current) throw new Error("Job Aborted");
+        if (typeof onTick === 'function') {
+          try { await onTick(); } catch {}
+        }
+        await new Promise(r => setTimeout(r, 100));
+      }
+    }
+    return arrived;
   };
 
   // Actively commands machine along Z axis and waits until physical arrival
@@ -1325,14 +1358,14 @@ export default function AutomatedDispensingPanel({
           if (probeTarget) {
             const cx = probeTarget.x + (toolOffset?.dx || 0) + calibCorrection.x;
             const cy = probeTarget.y + (toolOffset?.dy || 0) + calibCorrection.y;
-            await sendGcodeWait(`G1 X${cx.toFixed(3)} Y${cy.toFixed(3)} F300`);
+            await sendGcodeWait(`G1 X${cx.toFixed(3)} Y${cy.toFixed(3)} F${SAFE_FEEDS.travelXY}`);
             await sendGcodeWait('G4 P0.01'); // Force GRBL planner sync
             await new Promise(r => setTimeout(r, 300));
           }
         }
         const probeOk = await probeZSurface();
         setProbeResult(probeOk ? 'contact' : 'no-contact');
-        await sendGcodeWait(`G1 Z${safeTravelHeight} F300`); // retract
+        await sendGcodeWait(`G1 Z${safeTravelHeight} F${SAFE_FEEDS.z}`); // retract
         if (!probeOk) {
           console.log('[SurfaceProbe] Skipped — running with operator-set Z reference.');
         }
@@ -1364,7 +1397,7 @@ export default function AutomatedDispensingPanel({
           for (let f of solvedFiducials) {
             if (!isJobRunningRef.current) throw new Error("Job Aborted");
             const expectedMachine = applyTransform(transform, f.design);
-            await sendGcodeWait(`G1 Z${safeTravelHeight} F300`);
+            await sendGcodeWait(`G1 Z${safeTravelHeight} F${SAFE_FEEDS.z}`);
             const fidTravelSpeed = 400;
             await sendGcodeWait(`G1 X${expectedMachine.x.toFixed(3)} Y${expectedMachine.y.toFixed(3)} F${fidTravelSpeed}`);
             await sendGcodeWait('G4 P0.01'); // Force GRBL planner sync
@@ -1511,10 +1544,10 @@ export default function AutomatedDispensingPanel({
           p = { ...p, x: p.x - ox + boardOffX, y: p.y - oy + boardOffY };
         }
 
-        // In real dispensing, apply physical nozzle-to-camera offset so the needle lands on the component!
-        // In dry run, camera points at the component so offset is 0.
-        const offX = dryRunMode ? 0 : (localToolOffset?.dx || 0);
-        const offY = dryRunMode ? 0 : (localToolOffset?.dy || 0);
+        // Always apply Camera-to-Nozzle Tool Offset so the NOZZLE (not camera) lands on the component.
+        const offX = Number(localToolOffset?.dx) || 0;
+        const offY = Number(localToolOffset?.dy) || 0;
+        const hasNozzleOffset = Math.abs(offX) > 0.001 || Math.abs(offY) > 0.001;
 
         // ─── APPLY CALIBRATION CORRECTION AND TOOL OFFSET ──────
         const finalX = p.x + calibCorrection.x + offX;
@@ -1548,10 +1581,16 @@ export default function AutomatedDispensingPanel({
           return { finalX: mx + calibCorrection.x + offX, finalY: my + calibCorrection.y + offY };
         };
 
-        // Component outer boundary offsets in design space — [{dx, dy}, ...]
+        // Component outer boundary from file size (CSV Width/Height + Gerber copper bbox)
         const boundaryOffsets = getComponentBoundaryOffsets(seq[seqIdx]);
         const compDims = getComponentDimensions(seq[seqIdx]);
         const perimeterMm = calculatePerimeterLength(boundaryOffsets);
+        console.log(
+          `[Outline Size] ${p.id || p.componentIdentifier || globalPointCount}: ` +
+          `${compDims.width.toFixed(2)}×${compDims.height.toFixed(2)} mm ` +
+          `(source=${compDims.sizeSource || seq[seqIdx]?.sizeSource || 'unknown'}, ` +
+          `perim=${perimeterMm.toFixed(2)} mm)`
+        );
 
         let pressure, dwell;
         const configDwell = pressureSettings.customDwellTime || baseDwellTime;
@@ -1609,13 +1648,20 @@ export default function AutomatedDispensingPanel({
             perimeterMm: perimeterMm.toFixed(2),
           });
 
-          console.log(`[DryRun+Valve] Comp ${globalPointCount}/${totalPoints} @ (X${finalX.toFixed(3)}, Y${finalY.toFixed(3)}) | valveOn=${onCmd} valveOff=${offCmd}`);
+          console.log(
+            `[DryRun+Valve] Comp ${globalPointCount}/${totalPoints} @ NOZZLE (X${finalX.toFixed(3)}, Y${finalY.toFixed(3)})` +
+            ` | toolOffset dx=${offX} dy=${offY} | valveOn=${onCmd} valveOff=${offCmd}`
+          );
+          if (!hasNozzleOffset) {
+            console.warn('[DryRun+Valve] toolOffset is (0,0) — run Camera-to-Nozzle Calibration so glue hits the component');
+          }
 
-          // 1. Move XY to component center at safe travel height
+          // 1. Move XY so NOZZLE is over component center (tool offset already in finalX/Y)
           await moveCameraToTarget(finalX, finalY, inspectSpeed);
 
-          // 2. Optical Auto-Centering (vision servo snaps to THIS component only)
-          if (dryRunAutoCenter) {
+          // 2. Optical auto-center only when offset is 0 (camera still over part).
+          //    With tool offset applied, camera is off-part — vision jog would pull nozzle away.
+          if (dryRunAutoCenter && !hasNozzleOffset) {
             try {
               await new Promise(r => setTimeout(r, 250));
               const expQ = `expected_width_mm=${compDims.width}&expected_height_mm=${compDims.height}`;
@@ -1645,33 +1691,155 @@ export default function AutomatedDispensingPanel({
             } catch (err) {
               console.warn(`[Camera Alignment] Auto-center fetch error: ${err.message}`);
             }
+          } else if (hasNozzleOffset && dryRunAutoCenter) {
+            console.log('[DryRun+Valve] Skipping camera auto-center — nozzle offset active (camera is off-component)');
           }
 
-          // 3. Lower Z before opening valve (so 983A dispenses at work height)
+          // Build a real perimeter path (reject collapsed/identical points that made M8 end in ~1s)
+          const dispenseFeed = clampFeedXY(beadFeedRate || SAFE_FEEDS.dispenseXY, SAFE_FEEDS.dispenseXY);
+          const expectedPerim = Math.max(
+            perimeterMm || 0,
+            2 * ((compDims.width || 1) + (compDims.height || 1))
+          );
+          const buildAabbPath = () => {
+            const hw = Math.max(0.3, (compDims.width || 1) / 2);
+            const hh = Math.max(0.3, (compDims.height || 1) / 2);
+            return [
+              { x: finalX - hw, y: finalY - hh },
+              { x: finalX + hw, y: finalY - hh },
+              { x: finalX + hw, y: finalY + hh },
+              { x: finalX - hw, y: finalY + hh },
+              { x: finalX - hw, y: finalY - hh },
+            ];
+          };
+          const pathLengthOf = (pts) => {
+            let len = 0;
+            for (let i = 1; i < pts.length; i++) {
+              len += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+            }
+            return len;
+          };
+
+          let outlinePath = [];
+          for (const bp of boundaryPoints) {
+            if (!Number.isFinite(bp.x) || !Number.isFinite(bp.y)) continue;
+            const prev = outlinePath[outlinePath.length - 1];
+            if (prev && Math.hypot(bp.x - prev.x, bp.y - prev.y) < 0.05) continue;
+            outlinePath.push({ x: bp.x, y: bp.y });
+          }
+          // Close the loop back to first corner
+          if (outlinePath.length >= 2) {
+            const startPt = outlinePath[0];
+            const endPt = outlinePath[outlinePath.length - 1];
+            if (Math.hypot(endPt.x - startPt.x, endPt.y - startPt.y) >= 0.05) {
+              outlinePath.push({ x: startPt.x, y: startPt.y });
+            }
+          }
+          let pathLen = pathLengthOf(outlinePath);
+          // Collapsed / near-zero machine path → force AABB around nozzle so M8 lasts full edges
+          if (outlinePath.length < 3 || pathLen < Math.max(1.0, expectedPerim * 0.35)) {
+            outlinePath = buildAabbPath();
+            pathLen = pathLengthOf(outlinePath);
+            console.warn(
+              `[DryRun+Valve] Boundary collapsed/too short — using AABB ` +
+              `${(compDims.width || 1).toFixed(2)}×${(compDims.height || 1).toFixed(2)} mm around nozzle ` +
+              `(pathLen=${pathLen.toFixed(2)} mm)`
+            );
+          }
+          // Glue-ON duration = time to travel full perimeter at dispense feed (+ small margin)
+          const glueHoldMs = Math.max(
+            800,
+            Math.ceil((pathLen / Math.max(1, dispenseFeed / 60)) * 1000) + 250
+          );
+          const estSec = glueHoldMs / 1000;
+          console.log(
+            `[DryRun+Valve] Outline path: ${outlinePath.length} pts, ${pathLen.toFixed(2)} mm, ` +
+            `feed=${dispenseFeed} mm/min, glue signal HIGH for ≈ ${estSec.toFixed(1)}s (full boundary)`
+          );
+
+          // 3. Move to FIRST corner at safe height, then plunge (valve still OFF)
+          await moveCameraToTarget(outlinePath[0].x, outlinePath[0].y, inspectSpeed);
           if (dryRunLowerZ) {
-            console.log(`[DryRun+Valve] Lowering Z to ${zWork} before valve ON`);
+            console.log(`[DryRun+Valve] Lowering Z to ${zWork} at first corner (valve still OFF)`);
             await moveZAndWait(zWork, 250);
           }
 
-          // 4. Valve ON (M8 → Mega D8 HIGH → 983A / air compressor dispense)
-          console.log(`[DryRun+Valve] >>> opening glue valve for component ${globalPointCount}`);
-          await sendValveSignal(onCmd, 'ON');
+          // 4–6. Keep 983A trigger ACTIVE for the entire perimeter travel time.
+          // Many 983A units only push air on a rising edge / short timed shot — so while
+          // the nozzle walks each edge we (a) hold M8 HIGH and (b) re-trigger rising edges
+          // so pressure keeps pushing glue until the boundary is finished, then M9.
+          // 983A timed mode only fires on a rising edge — re-pulse while nozzle walks edges
+          const RETRIGGER_MS = 350;
+          let glueActive = false;
+          let lastRetriggerAt = 0;
+          let glueStartedAt = 0;
 
-          // 5. Trace outer boundary while valve is HIGH
+          const keepGlueDispensing = async () => {
+            if (!glueActive || !isJobRunningRef.current) return;
+            if (!window.serial?.writeLine) return;
+            const now = Date.now();
+            if (now - lastRetriggerAt < RETRIGGER_MS) return;
+            // Brief LOW → HIGH = new rising edge so air keeps pushing along the edge
+            lastRetriggerAt = now;
+            try {
+              await window.serial.writeLine(offCmd);
+              await new Promise(r => setTimeout(r, 40));
+              await window.serial.writeLine(onCmd);
+              console.log(`[DryRun+Valve] glue re-trigger ${onCmd} (t=${((now - glueStartedAt) / 1000).toFixed(1)}s)`);
+            } catch {}
+          };
+
+          console.log(
+            `[DryRun+Valve] >>> M8 ON — glue will stay active for ${estSec.toFixed(1)}s ` +
+            `while nozzle covers all edges (re-trigger every ${RETRIGGER_MS}ms)`
+          );
+          await sendValveSignal(onCmd, 'ON');
+          glueActive = true;
+          glueStartedAt = Date.now();
+          lastRetriggerAt = glueStartedAt;
+
           try {
-            for (let vi = 0; vi < boundaryPoints.length; vi++) {
-              const bp = boundaryPoints[vi];
-              await moveCameraToTarget(bp.x, bp.y, inspectSpeed);
-              if (vi === 0) await new Promise(r => setTimeout(r, 300));
+            for (let vi = 1; vi < outlinePath.length; vi++) {
+              if (!isJobRunningRef.current) throw new Error('Job Aborted');
+              const bp = outlinePath[vi];
+              const prev = outlinePath[vi - 1];
+              const edgeMm = Math.hypot(bp.x - prev.x, bp.y - prev.y);
+              const edgeMs = Math.ceil((edgeMm / Math.max(1, dispenseFeed / 60)) * 1000);
+              console.log(
+                `[DryRun+Valve] Edge ${vi}/${outlinePath.length - 1}: ` +
+                `(${prev.x.toFixed(3)},${prev.y.toFixed(3)}) → (${bp.x.toFixed(3)},${bp.y.toFixed(3)}) ` +
+                `${edgeMm.toFixed(2)} mm / ${edgeMs}ms | glue ACTIVE`
+              );
+              await keepGlueDispensing();
+              await moveCameraToTarget(bp.x, bp.y, dispenseFeed, {
+                minWaitMs: edgeMs,
+                onTick: keepGlueDispensing,
+              });
             }
-            await new Promise(r => setTimeout(r, 200));
+
+            // Hold HIGH until planned perimeter time is fully used (even if moves finished early)
+            const elapsed = Date.now() - glueStartedAt;
+            const remain = glueHoldMs - elapsed;
+            if (remain > 0) {
+              console.log(`[DryRun+Valve] Holding glue HIGH for remaining ${(remain / 1000).toFixed(1)}s to finish perimeter time`);
+              const holdEnd = Date.now() + remain;
+              while (Date.now() < holdEnd) {
+                if (!isJobRunningRef.current) throw new Error('Job Aborted');
+                await keepGlueDispensing();
+                await new Promise(r => setTimeout(r, 80));
+              }
+            }
+            console.log(
+              `[DryRun+Valve] Full perimeter + glue time done ` +
+              `(${pathLen.toFixed(2)} mm, ${((Date.now() - glueStartedAt) / 1000).toFixed(1)}s) — closing valve`
+            );
           } finally {
-            // 6. Valve OFF (M9 → Mega D8 LOW) — always, even if motion aborts
-            console.log(`[DryRun+Valve] <<< closing glue valve for component ${globalPointCount}`);
+            glueActive = false;
+            console.log(`[DryRun+Valve] <<< M9 OFF — glue stop after full boundary time`);
             await sendValveSignal(offCmd, 'OFF');
           }
 
-          // 7. Retract Z
+          // 7. Retract Z with valve already OFF
           if (dryRunLowerZ) {
             await moveZAndWait(safeTravelHeight, 300);
           }
@@ -1764,7 +1932,7 @@ export default function AutomatedDispensingPanel({
         await moveZAndWait(safeTravelHeight, 300); // Retract to safe height
       }
       if (!dryRunMode) {
-        await sendGcodeWait('G1 X0 Y0 F300'); // Move to home position
+        await sendGcodeWait(`G1 X0 Y0 F${SAFE_FEEDS.travelXY}`); // Move to home position
         await sendGcodeWait('G4 P0.01'); // Force GRBL planner sync // Wait for all moves to complete
       } else {
         toast.success(`Camera test complete! Verified all ${totalPoints} components.`);
@@ -1903,9 +2071,9 @@ export default function AutomatedDispensingPanel({
       const hasValidStation = station?.configured && Number.isFinite(station.x) && Number.isFinite(station.y) && station.x > 1 && station.y > 1;
       if (hasValidStation) {
         const liftZ = Math.max((station.z || 0) + 5, safeTravelHeight);
-        await sendGcodeWait(`G1 Z${liftZ.toFixed(3)} F300`);
-        await sendGcodeWait(`G1 X${station.x.toFixed(3)} Y${station.y.toFixed(3)} F300`);
-        await sendGcodeWait(`G1 Z${(station.z || 0).toFixed(3)} F300`);
+        await sendGcodeWait(`G1 Z${liftZ.toFixed(3)} F${SAFE_FEEDS.z}`);
+        await sendGcodeWait(`G1 X${station.x.toFixed(3)} Y${station.y.toFixed(3)} F${SAFE_FEEDS.travelXY}`);
+        await sendGcodeWait(`G1 Z${(station.z || 0).toFixed(3)} F${SAFE_FEEDS.z}`);
       } else {
         toast.warning('Purge station not configured — skipping purge.');
         return;
@@ -1925,7 +2093,7 @@ export default function AutomatedDispensingPanel({
         console.warn('[Purge] Dispenser OFF warning:', e.message);
       }
       if (hasValidStation) {
-        await sendGcodeWait(`G1 Z${safeTravelHeight.toFixed(3)} F300`);
+        await sendGcodeWait(`G1 Z${safeTravelHeight.toFixed(3)} F${SAFE_FEEDS.z}`);
       }
     } finally {
       setIsPurging(false);
@@ -1999,7 +2167,7 @@ export default function AutomatedDispensingPanel({
         await window.serial.writeLine(valveOffCmd);
       }
       await window.serial.writeLine(fw.relMode);
-      await window.serial.writeLine('G0 Z10 F300');
+      await window.serial.writeLine(`G0 Z10 F${SAFE_FEEDS.z}`);
       await window.serial.writeLine(fw.absMode);
     } catch {
       // The stop command is best effort; the machine state is reset below.
@@ -2019,7 +2187,7 @@ export default function AutomatedDispensingPanel({
     const corrX = mx + calibCorrection.x;
     const corrY = my + calibCorrection.y;
     await window.serial.writeLine(fw.absMode);
-    await window.serial.writeLine(`G1 Z${safeTravelHeight} F300`);
+    await window.serial.writeLine(`G1 Z${safeTravelHeight} F${SAFE_FEEDS.z}`);
     await window.serial.writeLine(`G1 X${corrX.toFixed(3)} Y${corrY.toFixed(3)} F${feed}`);
   };
 

@@ -4,7 +4,7 @@ import { getComponentBoundaryOffsets, calculatePerimeterLength } from '../../com
 export class DispensingSequencer {
   constructor() {
     this.safeHeight = 5; // mm above PCB
-    this.travelSpeed = 300; // mm/min — safe feed (≤ GRBL $111) to avoid lost steps / jerk
+    this.travelSpeed = 2500; // mm/min — FluidNC Y-limited travel (SAFE_FEEDS.travelXY)
     this.dispensingSpeed = 250; // mm/min — safe outline trace (≤ GRBL Y max)
   }
 

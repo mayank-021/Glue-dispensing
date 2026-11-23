@@ -181,10 +181,12 @@ function _median(nums) {
 
 /**
  * Bounding box of copper pads for ONE component body.
- * Uses pad centres for span, then adds a capped pad half-size — avoids huge Gerber
- * apertures inflating the outline across neighboring parts.
+ * Uses pad centres for span, then adds pad half-size.
+ * options.purpose === 'outline' → keep real file/Gerber extent (no shrink) for glue perimeter.
  */
-export function computePadsBoundingBox(pads) {
+export function computePadsBoundingBox(pads, options = {}) {
+  const purpose = options.purpose || 'default';
+  const forOutline = purpose === 'outline';
   if (!pads || pads.length === 0) return null;
   const pts = pads.filter(p => typeof p.x === 'number' && typeof p.y === 'number');
   if (!pts.length) return null;
@@ -192,12 +194,15 @@ export function computePadsBoundingBox(pads) {
   const halfSizes = pts.map(p => {
     const w = Number(p.width);
     const h = Number(p.height);
-    // Ignore absurd aperture sizes (>3mm half) — treat as 0.4mm flash
-    const hw = (Number.isFinite(w) && w > 0 && w < 6) ? w / 2 : 0.35;
-    const hh = (Number.isFinite(h) && h > 0 && h < 6) ? h / 2 : 0.35;
+    // Outline: allow large apertures; default mode still ignores absurd flashes
+    const maxAperture = forOutline ? 40 : 6;
+    const hw = (Number.isFinite(w) && w > 0 && w < maxAperture) ? w / 2 : 0.35;
+    const hh = (Number.isFinite(h) && h > 0 && h < maxAperture) ? h / 2 : 0.35;
     return Math.max(hw, hh);
   });
-  const padPad = Math.min(0.9, Math.max(0.2, _median(halfSizes)));
+  const padPad = forOutline
+    ? Math.min(2.5, Math.max(0.2, _median(halfSizes)))
+    : Math.min(0.9, Math.max(0.2, _median(halfSizes)));
 
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   for (const p of pts) {
@@ -210,13 +215,15 @@ export function computePadsBoundingBox(pads) {
   let width = (maxX - minX) + 2 * padPad;
   let height = (maxY - minY) + 2 * padPad;
 
-  // Safety cap so one outline never spans a whole neighborhood of parts
-  const maxLong = pts.length <= 2 ? 5.5 : pts.length <= 4 ? 8.0 : pts.length <= 8 ? 11.0 : 14.0;
-  const long = Math.max(width, height);
-  if (long > maxLong) {
-    const scale = maxLong / long;
-    width *= scale;
-    height *= scale;
+  // Default mode: soft safety cap. Outline mode: keep true copper span for big parts.
+  if (!forOutline) {
+    const maxLong = pts.length <= 2 ? 5.5 : pts.length <= 4 ? 8.0 : pts.length <= 8 ? 11.0 : 14.0;
+    const long = Math.max(width, height);
+    if (long > maxLong) {
+      const scale = maxLong / long;
+      width *= scale;
+      height *= scale;
+    }
   }
 
   return {
@@ -244,8 +251,9 @@ function splitPadsByProximity(pads) {
     return best;
   }).filter(d => Number.isFinite(d));
   const medNN = _median(nnds) || 1.2;
-  // Bridge opposite sides of small ICs (~4–6mm) but not separate nearby discretes
-  const linkDist = Math.min(6.5, Math.max(2.8, medNN * 2.8));
+  // Bridge opposite sides of ICs (large QFP/QFN need longer links) but not nearby discretes
+  const maxLink = pads.length >= 8 ? 20 : pads.length >= 4 ? 12 : 6.5;
+  const linkDist = Math.min(maxLink, Math.max(2.8, medNN * 3.2));
 
   const parent = pads.map((_, i) => i);
   const find = (i) => (parent[i] === i ? i : (parent[i] = find(parent[i])));
@@ -295,7 +303,8 @@ export function groupPadsIntoComponents(pads) {
   const components = [];
 
   const pushCluster = (id, memberPads, idSuffix = '') => {
-    const bbox = computePadsBoundingBox(memberPads);
+    // Use unclamped outline bbox so large packages keep true Gerber size
+    const bbox = computePadsBoundingBox(memberPads, { purpose: 'outline' });
     if (!bbox) return;
     const seed = memberPads[0];
     const cid = idSuffix ? `${id}${idSuffix}` : id;
@@ -307,6 +316,7 @@ export function groupPadsIntoComponents(pads) {
       y: bbox.y,
       width: bbox.width,
       height: bbox.height,
+      sizeSource: 'gerber',
       memberPads,
       padCount: memberPads.length,
       shape: 'rect',
@@ -329,15 +339,20 @@ export function groupPadsIntoComponents(pads) {
   }
 
   for (const p of singles) {
-    const bbox = computePadsBoundingBox([p]);
-    // Single flash: never let a bad aperture create a multi-component-sized box
-    const w = Math.min(bbox ? bbox.width : (p.width || 1), 3.2);
-    const h = Math.min(bbox ? bbox.height : (p.height || 1), 3.2);
+    const bbox = computePadsBoundingBox([p], { purpose: 'outline' });
+    // Prefer aperture size from Gerber; only soft-cap unknown tiny flashes
+    let w = bbox ? bbox.width : (p.width || 1);
+    let h = bbox ? bbox.height : (p.height || 1);
+    if (!(Number(p.width) > 0.5 || Number(p.height) > 0.5)) {
+      w = Math.min(w, 3.2);
+      h = Math.min(h, 3.2);
+    }
     components.push({
       ...p,
       id: p.id || p.componentIdentifier || `P${components.length + 1}`,
       width: w,
       height: h,
+      sizeSource: 'gerber',
       x: bbox ? bbox.x : p.x,
       y: bbox ? bbox.y : p.y,
       memberPads: [p],
@@ -349,111 +364,124 @@ export function groupPadsIntoComponents(pads) {
   return components;
 }
 
+/**
+ * Resolve component body size for glue outline.
+ * Prefer sizes from CSV / footprint / Gerber file — do not shrink trusted file sizes.
+ */
 export function getComponentDimensions(comp) {
-  if (!comp) return { width: 2.0, height: 1.25 };
+  if (!comp) return { width: 2.0, height: 1.25, sizeSource: 'estimate' };
 
-  // 0. Prefer pad-cluster bbox (multi-pad footprint → full component body)
-  const members = comp.memberPads || comp.pads;
-  if (Array.isArray(members) && members.length >= 2) {
-    const bbox = computePadsBoundingBox(members);
-    if (bbox) return { width: bbox.width, height: bbox.height };
+  const trusted = ['csv', 'footprint', 'package', 'gerber', 'file'];
+  const src = String(comp.sizeSource || '').toLowerCase();
+
+  // 0. Explicit file/CSV/Gerber body size — never clamp
+  if (
+    trusted.includes(src) &&
+    typeof comp.width === 'number' && comp.width > 0.05 &&
+    typeof comp.height === 'number' && comp.height > 0.05
+  ) {
+    return { width: comp.width, height: comp.height, sizeSource: src };
   }
 
-  // 1. Explicit body size already computed as a multi-pad / enriched footprint
-  if (comp.padCount >= 2 && typeof comp.width === 'number' && comp.width > 0.2
-      && typeof comp.height === 'number' && comp.height > 0.2) {
-    return { width: comp.width, height: comp.height };
+  // 1. Unclamped Gerber pad-cluster bbox (true copper extent of this component)
+  const members = comp.memberPads || comp.pads;
+  let gerberBox = null;
+  if (Array.isArray(members) && members.length >= 1) {
+    gerberBox = computePadsBoundingBox(members, { purpose: 'outline' });
   }
 
   const pkg = (comp.pkg || comp.package || comp.footprint || '').toLowerCase().trim();
+  let packageSize = null;
 
-  // 2. Direct package lookup
+  // 2. Direct package lookup / footprint name
   if (pkg && PACKAGE_DIMENSIONS[pkg]) {
-    return { ...PACKAGE_DIMENSIONS[pkg] };
-  }
-
-  // 3. Regex match for standard chip passives in footprint name
-  if (pkg) {
+    packageSize = { ...PACKAGE_DIMENSIONS[pkg], sizeSource: 'package' };
+  } else if (pkg) {
     const chipMatch = pkg.match(/(?:^|[_\-\s])(0201|0402|0603|0805|1206|1210|1812|2010|2512)(?:[_\-\s]|$)/);
     if (chipMatch && PACKAGE_DIMENSIONS[chipMatch[1]]) {
-      return { ...PACKAGE_DIMENSIONS[chipMatch[1]] };
+      packageSize = { ...PACKAGE_DIMENSIONS[chipMatch[1]], sizeSource: 'package' };
+    } else {
+      const dimMatch = pkg.match(/(\d+(?:\.\d+)?)\s*[xX*×]\s*(\d+(?:\.\d+)?)/);
+      if (dimMatch) {
+        const w = parseFloat(dimMatch[1]);
+        const h = parseFloat(dimMatch[2]);
+        if (w > 0.2 && h > 0.2) packageSize = { width: w, height: h, sizeSource: 'footprint' };
+      } else if (/sot-?23/i.test(pkg)) packageSize = { width: 2.9, height: 1.6, sizeSource: 'package' };
+      else if (/sot-?89/i.test(pkg)) packageSize = { width: 4.5, height: 2.5, sizeSource: 'package' };
+      else if (/sot-?223/i.test(pkg)) packageSize = { width: 6.5, height: 3.5, sizeSource: 'package' };
+      else if (/soic-?8|so-?8/i.test(pkg)) packageSize = { width: 4.9, height: 3.9, sizeSource: 'package' };
+      else if (/soic-?14/i.test(pkg)) packageSize = { width: 8.65, height: 3.9, sizeSource: 'package' };
+      else if (/soic-?16/i.test(pkg)) packageSize = { width: 9.9, height: 3.9, sizeSource: 'package' };
+      else if (/sop-?4|so-?4|optocoupler|pc8|ltv|vishay/i.test(pkg)) packageSize = { width: 4.6, height: 6.5, sizeSource: 'package' };
+      else if (/qfn|qfp/i.test(pkg)) packageSize = { width: 5.0, height: 5.0, sizeSource: 'package' };
+      else if (/sma|do-?214ac/i.test(pkg)) packageSize = { width: 4.5, height: 2.6, sizeSource: 'package' };
+      else if (/smb|do-?214aa/i.test(pkg)) packageSize = { width: 5.4, height: 3.6, sizeSource: 'package' };
     }
-
-    // 4. Regex for dimension in name like 5x5, 3x3mm, etc.
-    const dimMatch = pkg.match(/(\d+(?:\.\d+)?)\s*[xX*]\s*(\d+(?:\.\d+)?)/);
-    if (dimMatch) {
-      const w = parseFloat(dimMatch[1]);
-      const h = parseFloat(dimMatch[2]);
-      if (w > 0.2 && h > 0.2) return { width: w, height: h };
-    }
-
-    if (/sot-?23/i.test(pkg)) return { width: 2.9, height: 1.6 };
-    if (/sot-?89/i.test(pkg)) return { width: 4.5, height: 2.5 };
-    if (/sot-?223/i.test(pkg)) return { width: 6.5, height: 3.5 };
-    if (/soic-?8|so-?8/i.test(pkg)) return { width: 4.9, height: 3.9 };
-    if (/soic-?14/i.test(pkg)) return { width: 8.65, height: 3.9 };
-    if (/soic-?16/i.test(pkg)) return { width: 9.9, height: 3.9 };
-    if (/sop-?4|so-?4|optocoupler|pc8|ltv|vishay/i.test(pkg)) return { width: 4.6, height: 6.5 };
-    if (/qfn|qfp/i.test(pkg)) return { width: 5.0, height: 5.0 };
-    if (/sma|do-?214ac/i.test(pkg)) return { width: 4.5, height: 2.6 };
-    if (/smb|do-?214aa/i.test(pkg)) return { width: 5.4, height: 3.6 };
   }
 
-  // 5. Direct width/height — clamp so a bad value cannot span neighboring parts
-  if (typeof comp.width === 'number' && comp.width > 0.2 && typeof comp.height === 'number' && comp.height > 0.2) {
-    const maxLong = (comp.padCount || 1) <= 1 ? 3.2 : (comp.padCount <= 4 ? 8.0 : 12.0);
-    let w = comp.width, h = comp.height;
-    const long = Math.max(w, h);
-    if (long > maxLong) {
-      const scale = maxLong / long;
-      w *= scale; h *= scale;
+  // 3. Take the largest trusted extent so outline is never inside a big body
+  let width = 0;
+  let height = 0;
+  let sizeSource = 'estimate';
+
+  const consider = (w, h, source) => {
+    if (!(w > 0.05 && h > 0.05)) return;
+    if (w * h >= width * height) {
+      width = w;
+      height = h;
+      sizeSource = source;
     }
-    return { width: w, height: h };
+  };
+
+  if (packageSize) consider(packageSize.width, packageSize.height, packageSize.sizeSource);
+  if (gerberBox) consider(gerberBox.width, gerberBox.height, 'gerber');
+  if (typeof comp.width === 'number' && typeof comp.height === 'number') {
+    consider(comp.width, comp.height, src || 'file');
   }
 
-  // 6. Mild designator fallback only when size is completely unknown (keep compact)
+  if (width > 0.05 && height > 0.05) {
+    return { width, height, sizeSource };
+  }
+
+  // 4. Mild designator fallback only when size is completely unknown
   const id = String(comp.id || comp.componentIdentifier || '').toUpperCase();
-  if (/^VO?\d+/i.test(id) || /^U\d+/i.test(id)) return { width: 3.8, height: 4.6 };
-  if (/^Q\d+/i.test(id)) return { width: 2.9, height: 1.6 };
+  if (/^VO?\d+/i.test(id) || /^U\d+/i.test(id)) return { width: 3.8, height: 4.6, sizeSource: 'estimate' };
+  if (/^Q\d+/i.test(id)) return { width: 2.9, height: 1.6, sizeSource: 'estimate' };
 
-  return { width: 2.0, height: 1.25 };
+  return { width: 2.0, height: 1.25, sizeSource: 'estimate' };
 }
 
 /**
- * Generates outer boundary offsets [{dx, dy}, ...] relative to the component center point (0, 0).
- * Closing vertex is included so traversing the points forms a closed perimeter loop around the component outline.
- * Multi-pad parts: outline follows the copper pad-cluster AABB (one component, edges only).
+ * Outer boundary offsets [{dx, dy}, ...] relative to component center.
+ * Uses file/Gerber/CSV body size so large components get a matching perimeter.
  */
 export function getComponentBoundaryOffsets(comp, options = {}) {
-  const { margin = 0 } = options; // flush to body — oversized boxes were covering neighbors
+  const { margin = 0 } = options;
 
-  // Prefer real pad-cluster geometry when available (VO1 / Q1 / multi-pin)
+  const dims = getComponentDimensions(comp);
+  let w = Math.max(0.4, dims.width + margin * 2);
+  let h = Math.max(0.4, dims.height + margin * 2);
+  let ox = 0;
+  let oy = 0;
+
+  // If Gerber pads exist, expand to at least the true copper AABB (never shrink file size)
   const members = comp.memberPads || comp.pads;
-  if (Array.isArray(members) && members.length >= 2 && typeof comp.x === 'number' && typeof comp.y === 'number') {
-    const bbox = computePadsBoundingBox(members);
+  if (Array.isArray(members) && members.length >= 1 && typeof comp.x === 'number' && typeof comp.y === 'number') {
+    const bbox = computePadsBoundingBox(members, { purpose: 'outline' });
     if (bbox) {
-      const hw = bbox.width / 2 + margin;
-      const hh = bbox.height / 2 + margin;
-      // Offset AABB centre vs component mid (PnP mid may differ slightly)
-      const ox = bbox.x - comp.x;
-      const oy = bbox.y - comp.y;
-      return [
-        { dx: ox - hw, dy: oy - hh },
-        { dx: ox + hw, dy: oy - hh },
-        { dx: ox + hw, dy: oy + hh },
-        { dx: ox - hw, dy: oy + hh },
-        { dx: ox - hw, dy: oy - hh },
-      ];
+      w = Math.max(w, bbox.width + margin * 2);
+      h = Math.max(h, bbox.height + margin * 2);
+      ox = bbox.x - comp.x;
+      oy = bbox.y - comp.y;
     }
   }
 
-  const { width: rawW, height: rawH } = getComponentDimensions(comp);
-  const w = Math.max(0.4, rawW + margin * 2);
-  const h = Math.max(0.4, rawH + margin * 2);
-
   const angleRad = ((comp.rotation || 0) * Math.PI) / 180;
   const cos = Math.cos(angleRad), sin = Math.sin(angleRad);
-  const rot = (dx, dy) => ({ dx: dx * cos - dy * sin, dy: dx * sin + dy * cos });
+  const rot = (dx, dy) => ({
+    dx: ox + (dx * cos - dy * sin),
+    dy: oy + (dx * sin + dy * cos),
+  });
 
   const shape = (comp.shape || '').toLowerCase();
   if (shape === 'circle' || shape === 'c') {
@@ -462,23 +490,19 @@ export function getComponentBoundaryOffsets(comp, options = {}) {
     const pts = [];
     for (let i = 0; i <= numSteps; i++) {
       const theta = (2 * Math.PI * i) / numSteps;
-      pts.push({
-        dx: radius * Math.cos(theta),
-        dy: radius * Math.sin(theta)
-      });
+      pts.push(rot(radius * Math.cos(theta), radius * Math.sin(theta)));
     }
     return pts;
   }
 
-  // Rectangular outer boundary: 4 corners + closing back to first corner
   const hw = w / 2;
   const hh = h / 2;
   return [
-    rot(-hw, -hh), // Corner 1
-    rot(+hw, -hh), // Corner 2
-    rot(+hw, +hh), // Corner 3
-    rot(-hw, +hh), // Corner 4
-    rot(-hw, -hh)  // Closed perimeter back to Corner 1
+    rot(-hw, -hh),
+    rot(+hw, -hh),
+    rot(+hw, +hh),
+    rot(-hw, +hh),
+    rot(-hw, -hh),
   ];
 }
 

@@ -30,7 +30,8 @@ export default function JogPanel({
 
         try {
             let da = {};
-            const feed = axis === "Z" ? zFeedRate : (axis === "Y" ? Math.min(300, xyFeedRate) : xyFeedRate);
+            // X and Y both use xyFeedRate (clamped to SAFE_FEEDS.maxXY in jogRel)
+            const feed = axis === "Z" ? zFeedRate : xyFeedRate;
             if (axis === "X") da = { dx: dir * stepSize };
             else if (axis === "Y") da = { dy: dir * stepSize };
             else if (axis === "Z") da = { dz: dir * stepSize };

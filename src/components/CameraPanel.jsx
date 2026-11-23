@@ -982,7 +982,7 @@ export default function CameraPanel({
       cProps.setFidActiveId(targetFid.uniqueKey || targetFid.id);
     }
 
-    const NAV_FEED = 300; // mm/min — safe feed (≤ GRBL $111 Y max) to prevent lost steps / jerk
+    const NAV_FEED = 2500; // mm/min — matches FluidNC Y-limited travel (SAFE_FEEDS.travelXY)
     const transitSec = (dist / NAV_FEED) * 60;
     const transitMs = Math.max(800, Math.round(transitSec * 1000) + 400);
     settleUntilRef.current = Date.now() + transitMs;

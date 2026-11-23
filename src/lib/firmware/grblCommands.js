@@ -167,8 +167,9 @@ export function parseGrblStatus(line) {
     z = z - currentWco.z;
   }
 
-  const pn = line.match(/\|Pn:([A-Za-z]+)/);
-  const pinStr = pn ? pn[1] : (line.includes('Pn:') ? line.split('Pn:')[1].split('|')[0] : '');
+  // FluidNC may report Pn: or pn: — match case-insensitively; Z ≠ probe P
+  const pn = line.match(/\|Pn:([A-Za-z]*)/i);
+  const pinStr = pn ? pn[1].toUpperCase() : '';
   return {
     state:          m[1],
     x,
@@ -176,8 +177,9 @@ export function parseGrblStatus(line) {
     z,
     xTriggered:     pinStr.includes('X'),
     yTriggered:     pinStr.includes('Y'),
-    zTriggered:     pinStr.includes('Z'),
-    probeTriggered: pinStr.includes('Z'),
+    zTriggered:     /Z/.test(pinStr), // letter Z only (not probe P)
+    probeTriggered: /P/.test(pinStr) || /Z/.test(pinStr),
+    pinStr,
   };
 }
 

@@ -8,17 +8,18 @@ export const defaultAxisMap = {
 };
 
 /**
- * Safe feeds matched to GRBL caps set on connect:
- *   $110=500 (X max), $111=300 (Y max), $120≈80, $121≈50
- * XY travel is capped to Y max so diagonal moves do not lose steps.
+ * Feeds matched to FluidNC config.yaml axis max rates:
+ *   X 6000 mm/min (accel 500), Y 3000 mm/min (accel 200), Z 1000 mm/min (accel 25)
+ * XY travel/clamp uses Y max so diagonals stay within the slower axis.
  */
 export const SAFE_FEEDS = {
-  travelXY: 300,   // mm/min — rapid XY travel (≤ $111)
-  dispenseXY: 250, // mm/min — outline / bead tracing
-  z: 200,          // mm/min — Z plunge / retract
-  jog: 300,        // mm/min — manual / vision jogs
-  maxXY: 300,      // hard clamp for any XY F word
-  maxZ: 250,
+  travelXY: 2500,  // mm/min — rapid XY travel (≤ Y max 3000)
+  dispenseXY: 2000, // mm/min — outline / bead tracing (controlled glue bead)
+  z: 900,          // mm/min — Z plunge / retract (≤ Z max 1000)
+  jog: 4000,       // mm/min — manual / vision jogs
+  maxXY: 3000,     // hard clamp = FluidNC Y max_rate_mm_per_min
+  maxZ: 1000,      // hard clamp = FluidNC Z max_rate_mm_per_min
+  maxX: 6000,      // FluidNC X max_rate_mm_per_min (reference)
 };
 
 export const defaultFeeds = {
