@@ -37,7 +37,7 @@ DETECTION_INTERVAL = 0.06  # Real-time 60ms detection response for responsive mo
 
 # Hough Circle parameters — tune these for your fiducial size
 HOUGH_DP          = 1.2
-HOUGH_MIN_DIST    = 40    # Minimum px distance between circle centres
+HOUGH_MIN_DIST    = 22    # Allow inner metal pad to be found even if outer clearance ring is also detected
 HOUGH_PARAM1      = 80    # Canny upper threshold
 HOUGH_PARAM2      = 22    # Accumulator threshold (lowered to find smaller/dimmer fiducials)
 HOUGH_MIN_RADIUS  = 10    # Min fiducial radius (tiny silver dots are small!)
@@ -251,7 +251,7 @@ def refine_fiducial_to_metal_pad(gray: np.ndarray, px: int, py: int, pr: int):
     Returns (px, py, pr) refined, or the originals if refinement fails.
     """
     h, w = gray.shape[:2]
-    margin = max(pr + 14, int(pr * 1.9))
+    margin = max(pr + 8, int(pr * 1.15))
     x1 = max(0, px - margin)
     y1 = max(0, py - margin)
     x2 = min(w, px + margin)
@@ -260,11 +260,18 @@ def refine_fiducial_to_metal_pad(gray: np.ndarray, px: int, py: int, pr: int):
     if roi.size < 25:
         return px, py, pr
 
+    # Mask out corners beyond 1.15*pr so an adjacent white bed edge cannot skew Otsu
     blurred = cv2.GaussianBlur(roi, (5, 5), 0)
-    _, thresh = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    roi_cx, roi_cy = px - x1, py - y1
+    ry_i, rx_i = np.ogrid[:roi.shape[0], :roi.shape[1]]
+    in_circle = np.hypot(rx_i - roi_cx, ry_i - roi_cy) <= max(10, pr * 1.12)
+    circle_vals = blurred[in_circle]
+    if circle_vals.size < 25:
+        return px, py, pr
+    otsu_t, _ = cv2.threshold(circle_vals.reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    _, thresh = cv2.threshold(blurred, float(otsu_t), 255, cv2.THRESH_BINARY)
     contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
-    roi_cx, roi_cy = px - x1, py - y1
     best_cnt = None
     best_score = float("inf")
     expected_area = max(1.0, np.pi * (pr * pr))
@@ -297,7 +304,7 @@ def refine_fiducial_to_metal_pad(gray: np.ndarray, px: int, py: int, pr: int):
 
     if best_cnt is not None:
         (fx, fy), fr = cv2.minEnclosingCircle(best_cnt)
-        if max(6, pr * 0.25) <= fr <= pr * 1.15:
+        if max(20, pr * 0.42) <= fr <= pr * 1.15:
             return int(round(x1 + fx)), int(round(y1 + fy)), int(round(fr))
 
     # Fallback: radial brightness drop (metal → dark clearance) when Otsu contours
@@ -326,6 +333,62 @@ def refine_fiducial_to_metal_pad(gray: np.ndarray, px: int, py: int, pr: int):
                     return px, py, int(best_r)
 
     return px, py, pr
+
+
+def get_pad_geometric_center(gray: np.ndarray, px: int, py: int, pr: int):
+    """
+    Computes the glare-immune subpixel geometric centre of a metallic fiducial pad
+    using ring-relative midpoint thresholding + convexHull + minEnclosingCircle.
+    Returns (cx_subpx, cy_subpx, r_subpx) or None if segmentation fails.
+    """
+    h, w = gray.shape[:2]
+    bs = max(24, int(pr * 1.85))
+    x1, y1 = max(0, int(px) - bs), max(0, int(py) - bs)
+    x2, y2 = min(w, int(px) + bs), min(h, int(py) + bs)
+    if x2 - x1 < 12 or y2 - y1 < 12:
+        return None
+    roi = gray[y1:y2, x1:x2]
+    rcx, rcy = float(px - x1), float(py - y1)
+    ry, rx = np.ogrid[:roi.shape[0], :roi.shape[1]]
+    rd = np.hypot(rx - rcx, ry - rcy)
+    cz = rd <= pr * 0.90
+    rz = (rd >= pr * 1.20) & (rd <= pr * 1.65)
+    if not np.any(cz) or not np.any(rz):
+        return None
+    cmed = float(np.median(roi[cz]))
+    rmed = float(np.median(roi[rz]))
+    seg_t = int(max(75, min(195, (cmed + rmed) * 0.5)))
+    _, th = cv2.threshold(cv2.GaussianBlur(roi, (5, 5), 0), seg_t, 255, cv2.THRESH_BINARY)
+    th = cv2.morphologyEx(th, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    cnts, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts:
+        return None
+    best_cnt = None
+    best_score = float("inf")
+    exp_area = np.pi * (pr * pr)
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < exp_area * 0.35 or area > exp_area * 2.2:
+            continue
+        if cv2.pointPolygonTest(c, (rcx, rcy), False) >= 0:
+            best_cnt = c
+            break
+        M = cv2.moments(c)
+        if M["m00"] == 0:
+            continue
+        d = np.hypot(M["m10"] / M["m00"] - rcx, M["m01"] / M["m00"] - rcy)
+        if d < best_score:
+            best_score = d
+            best_cnt = c
+    if best_cnt is None:
+        return None
+    hull = cv2.convexHull(best_cnt)
+    (fx, fy), fr = cv2.minEnclosingCircle(hull)
+    if fr < max(10.0, pr * 0.55) or fr > pr * 1.55:
+        return None
+    if np.hypot(fx - rcx, fy - rcy) > pr * 0.85:
+        return None
+    return float(x1 + fx), float(y1 + fy), float(fr)
 
 
 # ──────────────────────────────────────────────
@@ -406,17 +469,70 @@ def vision_loop():
                 maxRadius=hough_max_r
             )
 
-            is_locked = False
+            # Collect candidates from BOTH HoughCircles and adaptive-threshold contours
+            # so matte grey pads, shiny HASL domes, and board-edge fiducials are all found.
+            candidate_list = []
             if raw is not None:
-                circles_np = np.round(raw[0, :]).astype(int)
-                # Convert pixel coordinates to machine-space mm offsets from crosshair
-                for (cpx, cpy, pr) in circles_np:
-                    px = int(cpx + rx1)
-                    py = int(cpy + ry1)
-                    # Snap oversized clearance-ring hits onto the bright metal pad
-                    px, py, pr = refine_fiducial_to_metal_pad(gray, px, py, int(pr))
+                for (cpx, cpy, pr) in np.round(raw[0, :]).astype(int):
+                    candidate_list.append((int(cpx + rx1), int(cpy + ry1), int(pr)))
 
-                    # --- Filter 1: Solid Fill Check (Rejects Through-Holes) ---
+            try:
+                blk = max(31, min(65, int(exp_radius_mm * 1.2 * eff_px_mm) | 1))
+                if blk % 2 == 0:
+                    blk += 1
+                adap = cv2.adaptiveThreshold(
+                    blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, blk, -6
+                )
+                c_contours, _ = cv2.findContours(adap, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                min_c_area = np.pi * (hough_min_r ** 2) * 0.65
+                max_c_area = np.pi * (hough_max_r ** 2) * 1.45
+                for cnt in c_contours or []:
+                    c_area = cv2.contourArea(cnt)
+                    if c_area < min_c_area or c_area > max_c_area:
+                        continue
+                    c_peri = cv2.arcLength(cnt, True)
+                    if c_peri <= 0:
+                        continue
+                    c_circ = (4.0 * np.pi * c_area) / (c_peri * c_peri)
+                    if c_circ < 0.62:
+                        continue
+                    (fx, fy), fr = cv2.minEnclosingCircle(cnt)
+                    fx_full = int(round(fx + rx1))
+                    fy_full = int(round(fy + ry1))
+                    fr_int = int(round(fr))
+                    if fr_int < hough_min_r or fr_int > hough_max_r:
+                        continue
+                    if not any(np.hypot(fx_full - ex, fy_full - ey) < max(12, fr_int * 0.6) for (ex, ey, _) in candidate_list):
+                        candidate_list.append((fx_full, fy_full, fr_int))
+            except Exception:
+                pass
+
+            is_locked = False
+            if candidate_list:
+                # Convert pixel coordinates to machine-space mm offsets from crosshair
+                for (raw_px, raw_py, raw_pr) in candidate_list:
+                    rx_p, ry_p, rr_p = refine_fiducial_to_metal_pad(gray, raw_px, raw_py, int(raw_pr))
+                    # Keep refined circle unless shrinking degraded core-vs-ring contrast (e.g., dome highlight)
+                    px, py, pr = rx_p, ry_p, rr_p
+                    if (rx_p, ry_p, rr_p) != (raw_px, raw_py, int(raw_pr)) and rr_p < int(raw_pr) * 0.85:
+                        def _quick_contrast(cx0, cy0, cr0):
+                            b0 = int(cr0 * 1.8)
+                            xa, ya = max(0, cx0 - b0), max(0, cy0 - b0)
+                            xb, yb = min(w, cx0 + b0), min(h, cy0 + b0)
+                            p0 = gray[ya:yb, xa:xb]
+                            if p0.size < 25: return -999.0
+                            yy, xx = np.ogrid[:p0.shape[0], :p0.shape[1]]
+                            dd = np.hypot(xx - (cx0 - xa), yy - (cy0 - ya))
+                            cz0, rz0 = dd <= cr0 * 0.9, (dd >= cr0 * 1.2) & (dd <= cr0 * 1.65)
+                            if not np.any(cz0) or not np.any(rz0): return -999.0
+                            return float(np.median(p0[cz0])) - float(np.median(p0[rz0]))
+                        if _quick_contrast(rx_p, ry_p, rr_p) < _quick_contrast(raw_px, raw_py, int(raw_pr)) - 4.0:
+                            px, py, pr = raw_px, raw_py, int(raw_pr)
+
+                    # Deduplicate after refinement
+                    if any(np.hypot(px - c["pixel_x"], py - c["pixel_y"]) < max(12, pr * 0.6) for c in detected_circles):
+                        continue
+
                     box_size = int(pr * 2.5)
                     x1 = max(0, px - box_size)
                     y1 = max(0, py - box_size)
@@ -426,77 +542,81 @@ def vision_loop():
                     
                     roi = gray[y1:y2, x1:x2]
                     roi_cx, roi_cy = px - x1, py - y1
-                    
-                    # --- Filter 1: Contiguous Area Profiling (Via & Silkscreen Rejection) ---
-                    # Instead of thin discrete rings, we analyze thick, continuous zones to 
-                    # guarantee we never 'miss' the shadow wall of a via hole.
-                    
-                    # Zone 1: Core (The fiducial dot or via hole)
-                    core_mask = np.zeros_like(roi)
-                    cv2.circle(core_mask, (roi_cx, roi_cy), pr, 255, -1)
-                    
-                    # Zone 2: Boundary (The immediate edge: clearance ring or via shadow wall)
-                    boundary_mask = np.zeros_like(roi)
-                    cv2.circle(boundary_mask, (roi_cx, roi_cy), int(pr * 1.3), 255, -1)
-                    cv2.circle(boundary_mask, (roi_cx, roi_cy), pr, 0, -1)
-                    
-                    # Zone 3: Outer Area (The extended area: dark board or bright via pad)
-                    outer_mask = np.zeros_like(roi)
-                    cv2.circle(outer_mask, (roi_cx, roi_cy), int(pr * 2.5), 255, -1)
-                    cv2.circle(outer_mask, (roi_cx, roi_cy), int(pr * 1.4), 0, -1)
-                    
-                    core_mean = cv2.mean(roi, mask=core_mask)[0]
-                    boundary_mean = cv2.mean(roi, mask=boundary_mask)[0]
-                    outer_mean = cv2.mean(roi, mask=outer_mask)[0]
 
-                    # Inner core (central 40% of radius) — the key through-hole discriminator.
-                    # A through-hole has a dark drill hole at its very centre; a solid fiducial pad
-                    # is uniformly bright all the way to the centre.
-                    inner_core_mask = np.zeros_like(roi)
-                    cv2.circle(inner_core_mask, (roi_cx, roi_cy), max(2, int(pr * 0.40)), 255, -1)
-                    inner_core_mean = cv2.mean(roi, mask=inner_core_mask)[0]
+                    ry_idx, rx_idx = np.ogrid[:roi.shape[0], :roi.shape[1]]
+                    r_dist = np.hypot(rx_idx - roi_cx, ry_idx - roi_cy)
+                    r_ang = np.arctan2(ry_idx - roi_cy, rx_idx - roi_cx)
 
-                    # CHECK 0: Ring/Donut Pattern — primary through-hole discriminator.
-                    # Through-hole: inner_core (drill hole) is much darker than overall core (annular rim).
-                    # Fiducial pad: inner_core ≈ core_mean (solid copper, uniform brightness centre-to-edge).
-                    if inner_core_mean < core_mean - 35 and inner_core_mean < 80:
-                        continue  # Ring pattern: through-hole (dark drill centre, bright annular rim)
+                    core_zone = r_dist <= (pr * 0.90)
+                    inner_zone = r_dist <= max(2.0, pr * 0.38)
+                    annular_zone = (r_dist >= pr * 0.48) & (r_dist <= pr * 0.90)
+                    ring_zone = (r_dist >= pr * 1.20) & (r_dist <= pr * 1.65)
+                    outer_zone = (r_dist >= pr * 1.40) & (r_dist <= pr * 2.50)
 
-                    # CHECK 1: The "Flatness" Rule (Rejects deep vias)
-                    # Relaxed to +40 so real PCBs with light green/white mask or illumination glare are not rejected
-                    if outer_mean > boundary_mean + 40:
+                    if not np.any(core_zone) or not np.any(ring_zone):
                         continue
 
-                    # CHECK 2: Solder Mask Rule
-                    # Relaxed to 220 to prevent rejecting boards under strong illumination
-                    if outer_mean > 220:
+                    core_pixels = roi[core_zone]
+                    ring_pixels = roi[ring_zone]
+                    core_mean = float(core_pixels.mean())
+                    core_median = float(np.median(core_pixels))
+                    boundary_mean = float(ring_pixels.mean())
+                    ring_median = float(np.median(ring_pixels))
+                    outer_mean = float(roi[outer_zone].mean()) if np.any(outer_zone) else boundary_mean
+                    inner_core_mean = float(roi[inner_zone].mean()) if np.any(inner_zone) else core_mean
+                    annular_mean = float(roi[annular_zone].mean()) if np.any(annular_zone) else core_mean
+
+                    # CHECK 0: Through-Hole Rejection (dark drill center inside bright copper ring)
+                    # Note: HASL domes with ring-light reflection can have inner=146, ann=176 — that is bright metal, NOT a drill hole!
+                    if inner_core_mean < 95 and ((inner_core_mean < core_mean - 28) or (annular_mean - inner_core_mean > 26)):
                         continue
 
-                    # CHECK 3: Core Brightness — lowered to 40 to allow for dimmer/smaller fiducials
-                    if core_mean < 40:
+                    # CHECK 1: Core Brightness
+                    if core_median < 55:
                         continue
 
-                    # CHECK 4: Physical Size Constraint
-                    # Standard PCB fiducials are ~0.2mm to 1.2mm radius.
+                    # CHECK 2: Physical Size Constraint (allows real 18-35px fiducials even if px/mm is ~98.5)
                     radius_mm = pr / eff_px_mm
-                    min_allow_r = max(0.20, exp_radius_mm * 0.45)
-                    max_allow_r = min(1.20, exp_radius_mm * 1.50)
+                    min_allow_r = max(0.17, exp_radius_mm * 0.34)
+                    max_allow_r = min(1.25, exp_radius_mm * 1.55)
                     if radius_mm < min_allow_r or radius_mm > max_allow_r:
                         continue
 
-                    # CHECK 5: Isolation Contrast Check — fiducial pad must contrast with boundary
-                    isolation_contrast = core_mean - boundary_mean
+                    # CHECK 3: Local Isolation Contrast (metal pad vs olive clearance ring)
+                    isolation_contrast = core_median - ring_median
                     if isolation_contrast < 10:
                         continue
 
-                    # CHECK 6: Solder Mask Glare & Ring Light Reflection Rejection
-                    # Rule A: Specular wash out — diffuse ring light reflections have extreme core glare AND bright boundary
-                    if core_mean > 195 and boundary_mean > 140:
-                        continue  # Saturated specular reflection / halo
+                    # CHECK 4: 8-Sector 360-degree Clearance Ring Check (1.20r - 1.65r)
+                    # Real fiducials have the olive clearance ring all 360° around the metal pad,
+                    # even near a PCB edge. Square pad corners fail because 2-3 sectors stay bright metal.
+                    dark_sectors = 0
+                    adj_bright = 0
+                    prev_bright = False
+                    for s_i in range(8):
+                        a_lo = -np.pi + s_i * (np.pi / 4.0)
+                        a_hi = a_lo + (np.pi / 4.0)
+                        sec_mask = ring_zone & (r_ang >= a_lo) & (r_ang < a_hi)
+                        if np.any(sec_mask):
+                            sec_med = float(np.median(roi[sec_mask]))
+                            is_dark = sec_med < (core_median - 10) and sec_med < 175
+                            if is_dark:
+                                dark_sectors += 1
+                                prev_bright = False
+                            else:
+                                if prev_bright:
+                                    adj_bright += 1
+                                prev_bright = True
+                        else:
+                            dark_sectors += 1
+                            prev_bright = False
+                    if dark_sectors < 7 or adj_bright > 0:
+                        continue
 
-                    # Rule B: True green solder-mask glare (G clearly exceeds both R and B).
-                    # Mild PCB colour-cast on silver/HASL pads must NOT be rejected — those often
-                    # have gdom~10-15 while still being metallic (R ≈ G or R > G).
+                    # CHECK 5: Solder Mask Glare, Ring Light & Pure-White Silkscreen Rejection
+                    if core_median > 205 and ring_median > 155:
+                        continue  # Saturated specular reflection / bed surface
+
                     if 0 <= px < w and 0 <= py < h:
                         c_box = max(2, int(pr * 0.45))
                         c_x1, c_y1 = max(0, px - c_box), max(0, py - c_box)
@@ -506,33 +626,31 @@ def vision_loop():
                             b_c, g_c, r_c = cv2.mean(c_patch)[:3]
                             if g_c > r_c + 15 and g_c > b_c + 15 and core_mean > 140:
                                 continue  # Glare reflection on green solder mask
+                            if core_median > 205 and r_c > 200 and g_c > 200 and b_c > 200 and abs(r_c - b_c) < 18:
+                                continue  # Pure white silkscreen
 
-                    # --- Filter 2: Solid Fill Check (Rejects False Geometries) ---
-                    # Bumpy, shiny solder has extreme bright spots (255) and dark shadows (120).
-                    # We use Otsu's method to automatically find the split between foreground and background.
+                    # CHECK 6: Ring-Relative Solid Fill (handles BOTH matte grey pads AND shiny HASL domes!)
+                    fill_thresh = min(core_median - 6, ring_median + 8)
+                    fill_ratio = float(np.mean(core_pixels > fill_thresh))
+                    if fill_ratio < 0.60:
+                        continue
+
+                    # CHECK 7: Connected-Blob Shape & Area Check (kills square pad corners & traces)
+                    # Midpoint between metal pad and olive clearance ring cleanly segments the pad alone
+                    seg_thresh = int(max(75, min(195, (core_median + ring_median) * 0.5)))
                     blurred_roi = cv2.GaussianBlur(roi, (5, 5), 0)
-                    _, thresh = cv2.threshold(blurred_roi, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-
-                    # Create a circular mask for the detected area
-                    mask = np.zeros_like(roi)
-                    cv2.circle(mask, (roi_cx, roi_cy), pr, 255, -1)
-
-                    # Count how much of the circle is actually filled with bright metal
-                    filled_pixels = cv2.bitwise_and(thresh, mask)
-                    fill_count = cv2.countNonZero(filled_pixels)
-                    expected_area = np.pi * (pr * pr)
-
-                    # Relaxed to 0.40 to allow for shiny solder reflections and highlight washouts
-                    if expected_area == 0 or (fill_count / expected_area) < 0.40:
-                        continue  # Reject hollow through-holes
-
-                    # --- Filter 2: Strict Circularity Check (Rejects Trace Pads / Lollipops) ---
+                    _, thresh = cv2.threshold(blurred_roi, seg_thresh, 255, cv2.THRESH_BINARY)
+                    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+                    thresh = cv2.morphologyEx(thresh, cv2.MORPH_CLOSE, kernel)
                     contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                     if not contours: continue
 
                     best_cnt = None
                     min_dist = float('inf')
                     for cnt in contours:
+                        if cv2.pointPolygonTest(cnt, (float(roi_cx), float(roi_cy)), False) >= 0:
+                            best_cnt = cnt
+                            break
                         M = cv2.moments(cnt)
                         if M["m00"] == 0: continue
                         cx_cnt = int(M["m10"] / M["m00"])
@@ -544,28 +662,46 @@ def vision_loop():
 
                     if best_cnt is None: continue
 
-                    area = cv2.contourArea(best_cnt)
-                    perimeter = cv2.arcLength(best_cnt, True)
+                    # Use convex hull so minor HASL edge notches don't blow up perimeter
+                    hull = cv2.convexHull(best_cnt)
+                    area = cv2.contourArea(hull)
+                    perimeter = cv2.arcLength(hull, True)
                     if perimeter == 0 or area == 0: continue
 
+                    expected_area = np.pi * (pr * pr)
+                    area_ratio = area / max(1.0, expected_area)
+                    if area_ratio > 1.95:
+                        continue  # Connected to a larger square pad / copper pour / bed
+
                     circularity = (4 * np.pi * area) / (perimeter * perimeter)
-                    if circularity < 0.50:
-                        continue  # Reject non-circular shapes and trace pads
-                            
-                    dx_px = px - cx
-                    dy_px = cy - py  # Invert Y: camera Y down → machine Y up
+                    if circularity < 0.72:
+                        continue  # Reject non-circular shapes, silkscreen digits, and pad corners
+
+                    _, _, bw, bh = cv2.boundingRect(hull)
+                    aspect = min(bw, bh) / max(1, max(bw, bh))
+                    if aspect < 0.72:
+                        continue
+
+                    # Snap to true geometric outer-rim centre of the convex hull (immune to dome glare)
+                    (fx_hull, fy_hull), fr_hull = cv2.minEnclosingCircle(hull)
+                    px_geo = float(x1 + fx_hull)
+                    py_geo = float(y1 + fy_hull)
+                    if np.hypot(px_geo - px, py_geo - py) <= pr * 0.65 and fr_hull >= max(10.0, pr * 0.6):
+                        px = int(round(px_geo))
+                        py = int(round(py_geo))
+                        pr = int(round(fr_hull))
+                        radius_mm = pr / eff_px_mm
+
+                    dx_px = px_geo - cx if np.hypot(px_geo - px, py_geo - py) <= pr * 0.65 else float(px - cx)
+                    dy_px = cy - (py_geo if np.hypot(px_geo - px, py_geo - py) <= pr * 0.65 else float(py))
                     dx_mm = round(dx_px / eff_px_mm, 4)
                     dy_mm = round(dy_px / eff_px_mm, 4)
 
                     # --- COMPOSITE FIDUCIAL CONFIDENCE SCORING ---
-                    # 1. Size match score
                     size_err = abs(radius_mm - exp_radius_mm) / exp_radius_mm
                     size_score = max(0.0, 1.0 - (size_err * 2.0))
-                    # 2. Circularity score
-                    circ_score = max(0.0, min(1.0, (circularity - 0.50) / 0.50))
-                    # 3. Isolation contrast score
-                    contrast_score = max(0.0, min(1.0, max(0.0, isolation_contrast) / 50.0))
-                    # 4. Proximity to crosshair / expected position
+                    circ_score = max(0.0, min(1.0, (circularity - 0.55) / 0.45))
+                    contrast_score = max(0.0, min(1.0, max(0.0, isolation_contrast) / 40.0))
                     dist_from_cross = np.hypot(dx_mm, dy_mm)
                     prox_score = max(0.0, 1.0 - (dist_from_cross / 12.0))
 
@@ -694,61 +830,26 @@ def annotate_frame(frame: np.ndarray) -> np.ndarray:
         last_x = best_circle["pixel_x"]
         last_y = best_circle["pixel_y"]
         pr = best_circle.get("radius", 20)
+        gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        geo = get_pad_geometric_center(gray_frame, last_x, last_y, pr)
+        if geo is not None:
+            tracked_x = int(round(geo[0]))
+            tracked_y = int(round(geo[1]))
+            best_circle["pixel_x"] = tracked_x
+            best_circle["pixel_y"] = tracked_y
+            best_circle["radius"]  = int(round(geo[2]))
+            eff_px_mm = get_effective_px_per_mm(w)
+            dx_px = geo[0] - cx
+            dy_px = cy - geo[1]
+            offset_dx = round(dx_px / eff_px_mm, 4)
+            offset_dy = round(dy_px / eff_px_mm, 4)
+            best_circle["offset_dx"] = offset_dx
+            best_circle["offset_dy"] = offset_dy
 
-        # Fast local search window around the fiducial
-        margin = max(45, int(pr * 2.5))
-        x1 = max(0, last_x - margin)
-        y1 = max(0, last_y - margin)
-        x2 = min(w, last_x + margin)
-        y2 = min(h, last_y + margin)
-
-        if x2 - x1 > 20 and y2 - y1 > 20:
-            gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            roi = gray_frame[y1:y2, x1:x2]
-            blurred_roi = cv2.GaussianBlur(roi, (5, 5), 0)
-            _, thresh = cv2.threshold(blurred_roi, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-            contours, _ = cv2.findContours(thresh, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-            roi_last_cx = last_x - x1
-            roi_last_cy = last_y - y1
-            best_cnt = None
-            best_score = float('inf')
-            expected_area = np.pi * (pr * pr)
-
-            for cnt in contours:
-                M = cv2.moments(cnt)
-                if M["m00"] == 0: continue
-                cx_cnt = int(M["m10"] / M["m00"])
-                cy_cnt = int(M["m01"] / M["m00"])
-                area = cv2.contourArea(cnt)
-                dist = np.hypot(cx_cnt - roi_last_cx, cy_cnt - roi_last_cy)
-                size_ratio = area / max(1.0, expected_area)
-                if 0.35 <= size_ratio <= 2.2:
-                    score = dist + abs(size_ratio - 1.0) * 20.0
-                    if score < best_score:
-                        best_score = score
-                        best_cnt = cnt
-
-            if best_cnt is not None:
-                M = cv2.moments(best_cnt)
-                tracked_x = int(round(x1 + M["m10"] / M["m00"]))
-                tracked_y = int(round(y1 + M["m01"] / M["m00"]))
-
-                # Update best_circle coordinates instantaneously to lock with this frame
-                best_circle["pixel_x"] = tracked_x
-                best_circle["pixel_y"] = tracked_y
-                eff_px_mm = get_effective_px_per_mm(w)
-                dx_px = tracked_x - cx
-                dy_px = cy - tracked_y
-                offset_dx = round(dx_px / eff_px_mm, 4)
-                offset_dy = round(dy_px / eff_px_mm, 4)
-                best_circle["offset_dx"] = offset_dx
-                best_circle["offset_dy"] = offset_dy
-
-                with state_lock:
-                    shared_state["best_circle"] = best_circle
-                    shared_state["offset_dx"]   = offset_dx
-                    shared_state["offset_dy"]   = offset_dy
+            with state_lock:
+                shared_state["best_circle"] = best_circle
+                shared_state["offset_dx"]   = offset_dx
+                shared_state["offset_dy"]   = offset_dy
 
     # ── Detected Circles ──────────────────────────────────────────
     # Draw all alternative raw circles in faint orange
@@ -1070,35 +1171,15 @@ def api_snap_offset():
     cx_frame, cy_frame = w // 2, h // 2
 
     px, py, pr = bc["pixel_x"], bc["pixel_y"], bc["radius"]
-
-    # Tight ROI centred on the detected circle — keeps Otsu's threshold clean
-    margin = pr + 10
-    x1 = max(0, px - margin)
-    y1 = max(0, py - margin)
-    x2 = min(w, px + margin)
-    y2 = min(h, py + margin)
-
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    roi  = gray[y1:y2, x1:x2]
-    if roi.size == 0:
-        return JSONResponse({"found": False, "error": "empty_roi"})
-
-    # Otsu isolates the bright copper pad from dark solder mask
-    blurred_roi = cv2.GaussianBlur(roi, (3, 3), 0)
-    _, thresh = cv2.threshold(blurred_roi, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-
-    # Brightness centroid — subpixel-accurate centre of the copper region
     eff_px_mm = get_effective_px_per_mm(w)
-    M = cv2.moments(thresh)
-    if M["m00"] == 0:
-        # Graceful fallback: Use Hough circle center instead of failing
+    geo = get_pad_geometric_center(gray, px, py, pr)
+    if geo is not None:
+        dx_mm = round((geo[0] - cx_frame) / eff_px_mm, 4)
+        dy_mm = round((cy_frame - geo[1]) / eff_px_mm, 4)
+    else:
         dx_mm = bc.get("offset_dx", round((px - cx_frame) / eff_px_mm, 4))
         dy_mm = bc.get("offset_dy", round((cy_frame - py) / eff_px_mm, 4))
-    else:
-        centroid_x = x1 + M["m10"] / M["m00"]   # back to full-frame coordinates
-        centroid_y = y1 + M["m01"] / M["m00"]
-        dx_mm = round((centroid_x - cx_frame) / eff_px_mm, 4)
-        dy_mm = round((cy_frame - centroid_y) / eff_px_mm, 4)  # invert Y: screen-down → machine-up
 
     return JSONResponse({
         "found": True,

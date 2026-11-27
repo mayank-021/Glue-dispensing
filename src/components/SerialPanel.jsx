@@ -260,8 +260,8 @@ export default function SerialPanel({
     const delay = (ms) => new Promise(r => setTimeout(r, ms));
 
     const queryStatus = async () => {
-      if (window.serial?.write) await window.serial.write('?');
-      else await window.serial.writeLine('?');
+        if (window.serial?.write) await window.serial.write('?');
+        else await window.serial.writeLine('?');
       await delay(60);
     };
 
@@ -366,7 +366,7 @@ export default function SerialPanel({
      * Immediately pull 10mm OFF the switch (opposite of seek). One clean move.
      */
     const pullOffImmediate = async (axis, pullFeed) => {
-      activeHomingAxisRef.current = null;
+        activeHomingAxisRef.current = null;
       await ensureUnlockedAndIdle();
 
       setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} ${axis}: pull-off +${PULL_MM} mm`].slice(-500));
@@ -406,8 +406,8 @@ export default function SerialPanel({
       setConsoleLines(prev => [...prev, `[SYS] ${new Date().toISOString()} ${phaseLabel}`].slice(-500));
       await ensureUnlockedAndIdle();
 
-      activeHomingAxisRef.current = null;
-      homingHitDetectedRef.current = false;
+        activeHomingAxisRef.current = null;
+        homingHitDetectedRef.current = false;
       if (axis === 'Z') latestGrblStatusRef.current.zTriggered = false;
       if (axis === 'X') latestGrblStatusRef.current.xTriggered = false;
       if (axis === 'Y') latestGrblStatusRef.current.yTriggered = false;

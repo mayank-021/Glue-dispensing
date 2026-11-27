@@ -902,6 +902,9 @@ export default function CameraPanel({
   const CONVERGE_STABLE_FRAMES = 2;      // fine-phase polls needed before saving (fast 2-frame convergence on Pi)
   const convergenceCountRef = useRef(0); // consecutive fine-phase frames within CONVERGE_MM
   const hasJoggedInCycleRef = useRef(false);
+  const isServoPollBusyRef = useRef(false); // prevents overlapping async poll cycles / double jogs
+  const lastServoStepRef = useRef(null);   // { dx, dy, jogDx, jogDy } for adaptive step gain
+  const learnedGainRef = useRef({ x: 0.85, y: 0.85 }); // damped initial gain; adapts to real px/mm ratio
 
   // Clear all correction/servo state on side switch to prevent top-side refs contaminating bottom-side saves.
   useEffect(() => {
@@ -911,6 +914,8 @@ export default function CameraPanel({
     convergenceCountRef.current = 0;
     servoStateRef.current = { phase: 'idle', lockedAt: null };
     isNavigatingRef.current = false;
+    lastServoStepRef.current = null;
+    isServoPollBusyRef.current = false;
   }, [side]);
 
   // ── Auto-fiducial search ──────────────────────────────────────────────────
@@ -1552,12 +1557,14 @@ export default function CameraPanel({
       fetch(`${PYTHON_URL}/api/start_detect`, { method: 'POST' }).catch(() => { });
 
       const pollId = setInterval(async () => {
+        if (isServoPollBusyRef.current) return;
         if (window.pauseSerialPolling || window.isJobRunning) return;
         if (isNavigatingRef.current) return;
         if (isJoggingRef.current) return;
         if (Date.now() < settleUntilRef.current) return;
         if (Date.now() < saveBlockRef.current) return;
 
+        isServoPollBusyRef.current = true;
         try {
           const r = await fetch(`${PYTHON_URL}/api/vision_data`);
           const data = await r.json();
@@ -1578,6 +1585,7 @@ export default function CameraPanel({
               servoStateRef.current = { phase: 'idle', lockedAt: null };
               convergenceCountRef.current = 0;
               hasJoggedInCycleRef.current = false;
+              lastServoStepRef.current = null;
             } else {
               return; // same slot — already converged, nothing to do
             }
@@ -1662,8 +1670,31 @@ export default function CameraPanel({
             }
           }
 
+          // Adaptive step-gain learning: measure how far the fiducial actually moved vs what we commanded
+          // so any px/mm mismatch never causes oscillation/overshoot.
+          if (lastServoStepRef.current) {
+            const prev = lastServoStepRef.current;
+            if (Math.abs(prev.jogDx) >= 0.15) {
+              const observedDx = prev.dx - dx;
+              if (observedDx * prev.jogDx > 0) {
+                const ratioX = observedDx / prev.jogDx;
+                const idealGainX = Math.max(0.40, Math.min(1.15, prev.gainX / Math.max(0.4, ratioX)));
+                learnedGainRef.current.x = 0.5 * learnedGainRef.current.x + 0.5 * idealGainX;
+              }
+            }
+            if (Math.abs(prev.jogDy) >= 0.15) {
+              const observedDy = prev.dy - dy;
+              if (observedDy * prev.jogDy > 0) {
+                const ratioY = observedDy / prev.jogDy;
+                const idealGainY = Math.max(0.40, Math.min(1.15, prev.gainY / Math.max(0.4, ratioY)));
+                learnedGainRef.current.y = 0.5 * learnedGainRef.current.y + 0.5 * idealGainY;
+              }
+            }
+          }
+
           // Allow convergence when within tolerance (CONVERGE_MM = 0.05 mm)
           if (dist <= CONVERGE_MM) {
+            lastServoStepRef.current = null;
             if (servoPhase !== 'fine') {
               // Coarse phase: Upgrade to fine mode for sub-pixel centroid verification
               servoStateRef.current = { ...servoStateRef.current, phase: 'fine' };
@@ -1688,22 +1719,27 @@ export default function CameraPanel({
           }
           convergenceCountRef.current = 0; // moved away from convergence zone — reset count
 
-          // Adaptive feedrate for smooth, quiet servo motion:
-          // Micro-moves (<0.3mm) run at 80 mm/min to prevent stepper clunk/jerk.
-          // Small moves (<1.5mm) run at 150 mm/min.
-          // Larger moves run at SERVO_FEED (400 mm/min).
-          const jogFeed = dist < 0.3 ? 120 : dist < 1.5 ? 200 : SERVO_FEED;
+          // Apply learned adaptive gain so crosshair lands on green circle without overshooting
+          const gX = learnedGainRef.current.x;
+          const gY = learnedGainRef.current.y;
+          const jogDx = parseFloat((dx * gX).toFixed(3));
+          const jogDy = parseFloat((dy * gY).toFixed(3));
+          const jogDist = Math.hypot(jogDx, jogDy);
 
-          const moveTimeMs = (dist / (jogFeed / 60)) * 1000;
-          const settleMs = Math.max(250, Math.ceil(moveTimeMs + 180));
+          const jogFeed = jogDist < 0.3 ? 120 : jogDist < 1.5 ? 200 : SERVO_FEED;
+          const moveTimeMs = (jogDist / (jogFeed / 60)) * 1000;
+          // Include GRBL ramp + USB camera frame flush overhead so we NEVER double-jog on a stale frame
+          const settleMs = Math.max(550, Math.ceil(moveTimeMs + 380));
           settleUntilRef.current = Date.now() + settleMs;
           isJoggingRef.current = true;
           if (jogTimeoutRef.current) clearTimeout(jogTimeoutRef.current);
           jogTimeoutRef.current = setTimeout(() => { isJoggingRef.current = false; }, settleMs);
 
-          console.log(`[PyServo] ${servoPhase === 'idle' ? 'Coarse' : 'Fine  '} jog ΔX:${dx.toFixed(3)} ΔY:${dy.toFixed(3)} mm (feed ${jogFeed} mm/min, settle ${settleMs}ms)`);
+          lastServoStepRef.current = { dx, dy, jogDx, jogDy, gainX: gX, gainY: gY };
+
+          console.log(`[PyServo] ${servoPhase === 'idle' ? 'Coarse' : 'Fine  '} jog ΔX:${jogDx.toFixed(3)} ΔY:${jogDy.toFixed(3)} mm (err ${dx.toFixed(3)},${dy.toFixed(3)} · gain ${gX.toFixed(2)},${gY.toFixed(2)} · feed ${jogFeed}, settle ${settleMs}ms)`);
           try {
-            const cmds = jogRel({ dx, dy, feed: jogFeed });
+            const cmds = jogRel({ dx: jogDx, dy: jogDy, feed: jogFeed });
             if (window.serial?.writeLine) {
               for (const line of cmds) {
                 await window.serial.writeLine(line);
@@ -1722,6 +1758,7 @@ export default function CameraPanel({
           }
 
         } catch (err) { console.warn('[PyServo] Poll error:', err); }
+        finally { isServoPollBusyRef.current = false; }
       }, 350);
 
       pythonPollRef.current = pollId;
@@ -1730,6 +1767,8 @@ export default function CameraPanel({
       convergenceCountRef.current = 0;
       settleUntilRef.current = 0;
       hasJoggedInCycleRef.current = false;
+      lastServoStepRef.current = null;
+      isServoPollBusyRef.current = false;
       return;
     }
 
