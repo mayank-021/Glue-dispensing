@@ -4,6 +4,7 @@ import { useToast } from '../Toast.jsx';
 import { clampFeedXY, clampFeedZ, jogRel, SAFE_FEEDS } from "../lib/motion/gcode.js";
 import { applyTransform, fitSimilarity, fitAffine } from "../lib/utils/transform2d.js";
 import { fw, parseGrblStatus } from '../lib/firmware/grblCommands.js';
+import { extractSilkscreenBoxesMm } from '../lib/gerber/extractPads.js';
 import "./AutomatedDispensingPanel.css";
 import { buildJobGlueSummary, GlueStore } from '../lib/glue/glueTracker.js';
 import { getZOffsetForPoint } from './BedCalibrationPanel.jsx';
@@ -12,7 +13,8 @@ import MaintenanceManager from './MaintenanceManager.jsx';
 import {
   SPC_KEY, spcLoad, spcAppend, parsePnpCsv,
   detectDnpComponents, autoComputePnpOffset, getComponentBoundaryOffsets, getComponentDimensions, calculatePerimeterLength,
-  detectPanelFromFiducials, groupPadsIntoComponents, computePadsBoundingBox,
+  detectPanelFromFiducials, groupPadsIntoComponents, computePadsBoundingBox, matchGerberPadsToPnpComponents,
+  detectBoundaryCollisions, savePackageToLibrary,
   nearestNeighborSort, totalTravelMm, Sparkline,
 } from './dispensingHelpers.jsx';
 
@@ -57,6 +59,8 @@ export default function AutomatedDispensingPanel({
   tipRotationManager,
   motionManager = null,
   pads = [],
+  layers = [],
+  onComponentOverlaysChange,
 }) {
   const toast = useToast();
   const [isJobRunning, setIsJobRunning] = useState(false);
@@ -155,7 +159,7 @@ export default function AutomatedDispensingPanel({
   // Pick & Place CSV import state
   const [pnpComponents, setPnpComponents] = useState([]);
   const [pnpFile, setPnpFile] = useState('');
-  const [pnpSideFilter, setPnpSideFilter] = useState('all');
+  const [pnpSideFilter, setPnpSideFilter] = useState('top');
   const [glueDotVolUl, setGlueDotVolUl] = useState(0.005);
   const [pnpFlipY, setPnpFlipY] = useState(false);
   const [pnpOffsetX, setPnpOffsetX] = useState(0);
@@ -163,6 +167,22 @@ export default function AutomatedDispensingPanel({
   const [pnpExcluded, setPnpExcluded] = useState(() => new Set()); // Set of excluded component IDs
   const [dotSpacingMm, setDotSpacingMm] = useState(2.0);           // gap between dots in dual/quad pattern
   const [customDotPatterns, setCustomDotPatterns] = useState({});   // { compId: 'single'|'dual'|'quad' }
+  const [boundaryMarginMm, setBoundaryMarginMm] = useState(() => {
+    try { const v = parseFloat(localStorage.getItem('dispenser_boundaryMarginMm')); return Number.isFinite(v) ? v : 0.25; } catch { return 0.25; }
+  });
+  const [valvePullbackMm, setValvePullbackMm] = useState(() => {
+    try { const v = parseFloat(localStorage.getItem('dispenser_valvePullbackMm')); return Number.isFinite(v) ? v : 0.30; } catch { return 0.30; }
+  });
+  const [defaultBoundaryPattern, setDefaultBoundaryPattern] = useState(() => {
+    try { return localStorage.getItem('dispenser_defaultPattern') || 'perimeter'; } catch { return 'perimeter'; }
+  });
+  const [compPatternOverrides, setCompPatternOverrides] = useState({}); // { [compId]: 'perimeter'|'two-sides'|'l-shape' }
+  const [compSizeOverrides, setCompSizeOverrides] = useState({});       // { [compId]: { width?, height?, rotation? } }
+  const [packageLibVersion, setPackageLibVersion] = useState(0);        // triggers recompute when library updates
+  const [selectedCadCompId, setSelectedCadCompId] = useState(null);
+  const [groupSelectMode, setGroupSelectMode] = useState(false);
+  const [selectedGroupIds, setSelectedGroupIds] = useState(() => new Set());
+  const [manualMergedGroups, setManualMergedGroups] = useState([]); // [{ id, memberIds: [] }]
   const [optimizePath, setOptimizePath] = useState(true);           // nearest-neighbor reorder
   const [pnpPanelRows, setPnpPanelRows] = useState(1);
   const [pnpPanelCols, setPnpPanelCols] = useState(1);
@@ -281,11 +301,12 @@ export default function AutomatedDispensingPanel({
     ? (pnpSideFilter === 'all' ? pnpComponents : pnpComponents.filter(c => c.side === pnpSideFilter))
     : [];
 
-  // Gerber pads grouped by refdes — used to size PnP outlines from real copper extents
+  // Gerber pads grouped by real refdes — exclude synthetic auto-cluster IDs (C1, C2, IC1...)
   const gerberComponentsById = useMemo(() => {
     const map = new Map();
     try {
       for (const g of groupPadsIntoComponents(pads || [])) {
+        if (g.sizeSource === 'gerber_pair' || g.sizeSource === 'gerber_cluster') continue;
         const key = String(g.componentIdentifier || g.id || '').toUpperCase();
         if (key) map.set(key, g);
       }
@@ -293,44 +314,103 @@ export default function AutomatedDispensingPanel({
     return map;
   }, [pads]);
 
+  // Extract closed component courtyard boxes from Silkscreen Gerber layers (.GTO/.GBO)
+  const silkscreenBoxes = useMemo(() => {
+    if (!Array.isArray(layers) || layers.length === 0) return [];
+    const boxes = [];
+    for (const l of layers) {
+      if (l.type === 'silkscreen' && l.text) {
+        boxes.push(...extractSilkscreenBoxesMm(l.text, l.side || 'top'));
+      }
+    }
+    return boxes;
+  }, [layers]);
+
   // Active components only — drives the actual job (one outline per component).
-  // Size = max(CSV body, Gerber copper bbox) so large parts keep file size for glue perimeter.
+  // Uses Voronoi nearest-owner Gerber matching so dense neighbors never steal each other's pads.
   const filteredPnpComponents = useMemo(() => {
-    return sideFilteredComponents
+    const rawActiveBase = sideFilteredComponents
       .filter(c => !pnpExcluded.has(c.id))
       .map(c => {
-        const key = String(c.id || c.componentIdentifier || '').toUpperCase();
-        const gerber = gerberComponentsById.get(key);
-        const csvW = Number(c.width) || 0;
-        const csvH = Number(c.height) || 0;
-        const base = {
+        const ov = compSizeOverrides[c.id];
+        return {
           ...c,
           pkg: c.pkg || c.footprint,
           footprint: c.footprint || c.pkg,
           x: c.x + pnpOffsetX,
           y: (pnpFlipY ? -c.y : c.y) + pnpOffsetY,
-          sizeSource: c.sizeSource || 'estimate',
+          width: ov?.width != null ? ov.width : c.width,
+          height: ov?.height != null ? ov.height : c.height,
+          rotation: ov?.rotation != null ? ov.rotation : c.rotation,
+          sizeSource: ov?.width != null ? 'manual' : (c.sizeSource || 'estimate'),
         };
-        if (gerber && Array.isArray(gerber.memberPads) && gerber.memberPads.length >= 1) {
-          const bbox = computePadsBoundingBox(gerber.memberPads, { purpose: 'outline' });
-          if (bbox) {
-            const width = Math.max(csvW, bbox.width);
-            const height = Math.max(csvH, bbox.height);
-            const fromCsv = csvW >= bbox.width && csvH >= bbox.height && (c.sizeSource === 'csv' || c.sizeSource === 'footprint');
-            return {
-              ...base,
-              width,
-              height,
-              memberPads: gerber.memberPads,
-              padCount: gerber.padCount || gerber.memberPads.length,
-              sizeSource: fromCsv ? (c.sizeSource || 'csv') : (csvW > 0.05 ? 'csv+gerber' : 'gerber'),
-              centerMethod: 'pnp_csv+gerber_bbox',
-            };
-          }
-        }
-        return base;
       });
-  }, [sideFilteredComponents, pnpExcluded, pnpOffsetX, pnpOffsetY, pnpFlipY, gerberComponentsById]);
+
+    // Deduplicate same-refdes (< 4.0mm) or co-located (< 0.5mm) entries so a component is never drawn twice
+    const activeBase = [];
+    for (const c of rawActiveBase) {
+      const cId = String(c.id || '').trim().toUpperCase();
+      const dupIdx = activeBase.findIndex(existing => {
+        const eId = String(existing.id || '').trim().toUpperCase();
+        const dist = Math.hypot(existing.x - c.x, existing.y - c.y);
+        return (cId && eId === cId && dist < 4.0) || dist < 0.5;
+      });
+      if (dupIdx < 0) {
+        activeBase.push(c);
+      } else {
+        const existing = activeBase[dupIdx];
+        const score = item => (item.sizeSource === 'manual' ? 4 : item.sizeSource === 'csv' ? 3 : item.pkg ? 2 : 1);
+        if (score(c) > score(existing)) {
+          activeBase[dupIdx] = c;
+        }
+      }
+    }
+
+    // Pre-assign unlabeled Gerber pads via Voronoi nearest-owner matching
+    const voronoiMap = matchGerberPadsToPnpComponents(activeBase, pads || []);
+
+    return activeBase.map(base => {
+      if (base.sizeSource === 'manual') return base;
+      const key = String(base.id || base.componentIdentifier || '').toUpperCase();
+      const gerber = gerberComponentsById.get(key);
+      if (gerber && Array.isArray(gerber.memberPads) && gerber.memberPads.length >= 1 && Math.hypot(gerber.x - base.x, gerber.y - base.y) <= 2.5) {
+        return {
+          ...base,
+          memberPads: gerber.memberPads,
+          padCount: gerber.padCount || gerber.memberPads.length,
+          sizeSource: (base.sizeSource === 'csv' || base.sizeSource === 'footprint') ? base.sizeSource : 'gerber',
+          centerMethod: 'pnp_csv+gerber_oriented',
+        };
+      }
+      const ownedPads = voronoiMap.get(base.id) || [];
+      if (ownedPads.length >= 2) {
+        return {
+          ...base,
+          memberPads: ownedPads,
+          padCount: ownedPads.length,
+          sizeSource: (base.sizeSource === 'csv' || base.sizeSource === 'footprint') ? base.sizeSource : 'gerber',
+          centerMethod: 'pnp_csv+gerber_voronoi',
+        };
+      }
+      // Silkscreen courtyard box fallback: match closed silkscreen rectangle centered near (base.x, base.y)
+      if (base.sizeSource === 'estimate' && silkscreenBoxes.length > 0) {
+        const silkMatch = silkscreenBoxes.find(sb =>
+          (!sb.side || !base.side || sb.side === base.side) &&
+          Math.hypot(sb.x - base.x, sb.y - base.y) <= 0.85
+        );
+        if (silkMatch) {
+          return {
+            ...base,
+            width: silkMatch.width,
+            height: silkMatch.height,
+            sizeSource: 'silkscreen',
+            centerMethod: 'pnp_csv+silkscreen_courtyard',
+          };
+        }
+      }
+      return base;
+    });
+  }, [sideFilteredComponents, pnpExcluded, pnpOffsetX, pnpOffsetY, pnpFlipY, gerberComponentsById, pads, silkscreenBoxes, compSizeOverrides, packageLibVersion]);
 
   // Nearest-neighbor reorder of active components (same set, cheaper travel path)
   const optimizedPnpComponents = useMemo(() => {
@@ -338,7 +418,41 @@ export default function AutomatedDispensingPanel({
     return nearestNeighborSort(filteredPnpComponents);
   }, [filteredPnpComponents, optimizePath, isPnpMode]);
 
-  const effectiveSequence = isPnpMode ? optimizedPnpComponents : activeSequence;
+  const effectiveSequence = useMemo(() => {
+    const baseSeq = isPnpMode ? optimizedPnpComponents : activeSequence;
+    if (!manualMergedGroups || manualMergedGroups.length === 0) return baseSeq;
+
+    const mergedMemberSet = new Set();
+    const result = [];
+    for (const grp of manualMergedGroups) {
+      const members = baseSeq.filter(c => grp.memberIds.includes(c.id));
+      if (members.length < 2) continue;
+      members.forEach(m => mergedMemberSet.add(m.id));
+      const allMemberPads = members.flatMap(m => (Array.isArray(m.memberPads) && m.memberPads.length > 0) ? m.memberPads : [m]);
+      const bbox = computePadsBoundingBox(allMemberPads, { purpose: 'outline' });
+      if (bbox) {
+        result.push({
+          ...members[0],
+          id: grp.id,
+          componentIdentifier: grp.id,
+          pkg: members.map(m => m.id).join('+'),
+          x: bbox.x,
+          y: bbox.y,
+          width: bbox.width,
+          height: bbox.height,
+          rotation: 0,
+          memberPads: allMemberPads,
+          padCount: allMemberPads.length,
+          sizeSource: 'manual_group',
+          isManualGroup: true,
+        });
+      }
+    }
+    for (const c of baseSeq) {
+      if (!mergedMemberSet.has(c.id)) result.push(c);
+    }
+    return result;
+  }, [isPnpMode, optimizedPnpComponents, activeSequence, manualMergedGroups]);
 
   // Find which board a given pad belongs to by spatial proximity
   const getPadBoard = useCallback((pad) => {
@@ -376,6 +490,66 @@ export default function AutomatedDispensingPanel({
     }
     return boardsWithPads.size >= Math.min(2, panelBoards.length);
   }, [panelBoards, effectiveSequence, getPadBoard]);
+
+  // Sync resolved component boundaries & glue perimeter paths up to the main PCB SVG overlay
+  useEffect(() => {
+    if (typeof onComponentOverlaysChange !== 'function') return;
+    if (!effectiveSequence || effectiveSequence.length === 0) {
+      onComponentOverlaysChange([]);
+      return;
+    }
+    const collisionMap = detectBoundaryCollisions(effectiveSequence, {
+      margin: boundaryMarginMm,
+      patternOverrides: compPatternOverrides,
+      defaultPattern: defaultBoundaryPattern,
+    });
+    const baseOverlays = effectiveSequence.map(c => {
+      const dims = getComponentDimensions(c);
+      const pat = compPatternOverrides[c.id] || defaultBoundaryPattern || 'perimeter';
+      return {
+        id: c.id,
+        x: c.x,
+        y: c.y,
+        width: dims.width,
+        height: dims.height,
+        rotation: c.rotation || 0,
+        sizeSource: dims.sizeSource || c.sizeSource || 'estimate',
+        bodyOffsets: getComponentBoundaryOffsets(c, { margin: 0, pattern: 'perimeter' }),
+        glueOffsets: getComponentBoundaryOffsets(c, { margin: boundaryMarginMm, pattern: pat }),
+        isSelected: selectedCadCompId === c.id,
+        hasCollision: collisionMap.has(c.id),
+        side: c.side || side,
+      };
+    }).filter(c => !c.side || c.side === 'all' || c.side === side);
+
+    // Replicate component overlays across all panel boards when working from a single-board PnP/component list
+    let overlays = baseOverlays;
+    if (isPnpPanel) {
+      overlays = [];
+      for (let row = 0; row < pnpPanelRows; row++) {
+        for (let col = 0; col < pnpPanelCols; col++) {
+          const ox = col * pnpPanelStepX;
+          const oy = row * pnpPanelStepY;
+          for (const ov of baseOverlays) {
+            overlays.push({ ...ov, x: ov.x + ox, y: ov.y + oy });
+          }
+        }
+      }
+    } else if (!isFlatPads && Array.isArray(panelBoards) && panelBoards.length > 1) {
+      const boardOffsets = panelBoards.filter(b => b.offsetX != null || b.offsetY != null);
+      if (boardOffsets.length > 1) {
+        overlays = [];
+        for (const b of boardOffsets) {
+          const ox = Number(b.offsetX) || 0;
+          const oy = Number(b.offsetY) || 0;
+          for (const ov of baseOverlays) {
+            overlays.push({ ...ov, x: ov.x + ox, y: ov.y + oy });
+          }
+        }
+      }
+    }
+    onComponentOverlaysChange(overlays);
+  }, [effectiveSequence, boundaryMarginMm, compPatternOverrides, defaultBoundaryPattern, selectedCadCompId, onComponentOverlaysChange, isPnpPanel, pnpPanelRows, pnpPanelCols, pnpPanelStepX, pnpPanelStepY, isFlatPads, panelBoards, side]);
 
   // Travel savings vs original CSV order — computed in machine space across ALL panel boards.
   const pathStats = useMemo(() => {
@@ -1581,15 +1755,19 @@ export default function AutomatedDispensingPanel({
           return { finalX: mx + calibCorrection.x + offX, finalY: my + calibCorrection.y + offY };
         };
 
-        // Component outer boundary from file size (CSV Width/Height + Gerber copper bbox)
-        const boundaryOffsets = getComponentBoundaryOffsets(seq[seqIdx]);
+        // Component outer boundary from file size (CSV Width/Height + Gerber copper bbox) + needle clearance margin
+        const activePattern = compPatternOverrides[seq[seqIdx]?.id] || defaultBoundaryPattern || 'perimeter';
+        const boundaryOffsets = getComponentBoundaryOffsets(seq[seqIdx], {
+          margin: boundaryMarginMm,
+          pattern: activePattern,
+        });
         const compDims = getComponentDimensions(seq[seqIdx]);
         const perimeterMm = calculatePerimeterLength(boundaryOffsets);
         console.log(
           `[Outline Size] ${p.id || p.componentIdentifier || globalPointCount}: ` +
           `${compDims.width.toFixed(2)}×${compDims.height.toFixed(2)} mm ` +
           `(source=${compDims.sizeSource || seq[seqIdx]?.sizeSource || 'unknown'}, ` +
-          `perim=${perimeterMm.toFixed(2)} mm)`
+          `margin=+${boundaryMarginMm}mm, pattern=${activePattern}, perim=${perimeterMm.toFixed(2)} mm)`
         );
 
         let pressure, dwell;
@@ -1627,7 +1805,7 @@ export default function AutomatedDispensingPanel({
         // Map component outer boundary offsets to final machine coordinates
         const boundaryPoints = boundaryOffsets.map(bo => {
           const { finalX: bx, finalY: by } = designToFinalXY(bo.dx, bo.dy);
-          return { x: bx, y: by };
+          return { x: bx, y: by, penUp: Boolean(bo.penUp) };
         });
 
         if (dryRunMode) {
@@ -1844,33 +2022,113 @@ export default function AutomatedDispensingPanel({
             await moveZAndWait(safeTravelHeight, 300);
           }
         } else {
-          // ── Outer Boundary / Outline Dispensing for Component ──
-          // motionManager speed is mm/s — convert then hard-clamp to GRBL-safe feeds
+          // ── Real Dispensing Mode: Trace Rotated Outer Boundary Edges Physically ──
+          setJobStage('dispensing');
           const profileMmMin = (motionManager?.getActiveSettings()?.speed || 5) * 60;
           const activeSpeedMmMin = clampFeedXY(profileMmMin, SAFE_FEEDS.travelXY);
           const activeZSpeedMmMin = clampFeedZ(Math.min(activeSpeedMmMin * 0.7, SAFE_FEEDS.z), SAFE_FEEDS.z);
           const activeDispenseSpeed = clampFeedXY(beadFeedRate || SAFE_FEEDS.dispenseXY, SAFE_FEEDS.dispenseXY);
+          const onCmd = (valveOnCmd || fw.dispenserOn(pwmDuty) || 'M8').trim();
+          const offCmd = (valveOffCmd || fw.dispenserOff || 'M9').trim();
 
-          // Verify all boundary points are within soft axis limits
+          // Build deduplicated perimeter path from boundaryPoints (already rotated by comp.rotation + xf)
+          let outlinePath = [];
           for (const bp of boundaryPoints) {
+            if (!Number.isFinite(bp.x) || !Number.isFinite(bp.y)) continue;
+            const prev = outlinePath[outlinePath.length - 1];
+            if (prev && !bp.penUp && Math.hypot(bp.x - prev.x, bp.y - prev.y) < 0.05) continue;
+            outlinePath.push({ x: bp.x, y: bp.y, penUp: Boolean(bp.penUp) });
+          }
+          if (activePattern === 'perimeter' && outlinePath.length >= 2) {
+            const s0 = outlinePath[0], e0 = outlinePath[outlinePath.length - 1];
+            if (Math.hypot(e0.x - s0.x, e0.y - s0.y) >= 0.05) outlinePath.push({ x: s0.x, y: s0.y, penUp: false });
+          }
+          let pathLen = 0;
+          for (let i = 1; i < outlinePath.length; i++) {
+            if (!outlinePath[i].penUp) {
+              pathLen += Math.hypot(outlinePath[i].x - outlinePath[i - 1].x, outlinePath[i].y - outlinePath[i - 1].y);
+            }
+          }
+          // Fallback rotated rectangle around component center if boundary collapsed
+          if (outlinePath.length < 2 || pathLen < 0.4) {
+            const hw = Math.max(0.4, (compDims.width || 1.5) / 2 + boundaryMarginMm);
+            const hh = Math.max(0.4, (compDims.height || 1.0) / 2 + boundaryMarginMm);
+            const rad = ((seq[seqIdx]?.rotation || 0) * Math.PI) / 180;
+            const cR = Math.cos(rad), sR = Math.sin(rad);
+            const rPt = (dx, dy) => ({ x: finalX + (dx * cR - dy * sR), y: finalY + (dx * sR + dy * cR), penUp: false });
+            outlinePath = [rPt(-hw, -hh), rPt(hw, -hh), rPt(hw, hh), rPt(-hw, hh), rPt(-hw, -hh)];
+            pathLen = 0;
+            for (let i = 1; i < outlinePath.length; i++) {
+              pathLen += Math.hypot(outlinePath[i].x - outlinePath[i - 1].x, outlinePath[i].y - outlinePath[i - 1].y);
+            }
+          }
+
+          for (const bp of outlinePath) {
             assertInBounds(bp.x, bp.y, zWork, `comp ${globalPointCount} boundary`);
           }
 
-          const cmds = dispenseOutline({
-            boundaryPoints,
-            zWork,
-            zSafe: safeTravelHeight,
-            feedXY: activeSpeedMmMin,
-            feedZ: activeZSpeedMmMin,
-            feedDispense: activeDispenseSpeed,
-            pressure,
-            pwmDuty,
-            valveOn: valveOnCmd || fw.dispenserOn(pwmDuty),
-            valveOff: valveOffCmd || fw.dispenserOff,
-          });
+          console.log(
+            `[Outline Dispensing] Comp ${globalPointCount}/${totalPoints} (${p.id || 'P' + globalPointCount}, rot=${seq[seqIdx]?.rotation || 0}°, pattern=${activePattern}): ` +
+            `${outlinePath.length} pts, perim=${pathLen.toFixed(2)}mm, pullback=${valvePullbackMm}mm`
+          );
 
-          console.log(`[Outline Dispensing] Comp ${globalPointCount}: Executing outline (Valve ON: ${valveOnCmd || 'M8'}, Valve OFF: ${valveOffCmd || 'M9'})`, cmds);
-          for (const c of cmds) await sendGcodeWait(c);
+          // 1. Travel to first boundary corner at safe Z, then plunge to work Z
+          await moveCameraToTarget(outlinePath[0].x, outlinePath[0].y, activeSpeedMmMin);
+          await moveZAndWait(zWork, activeZSpeedMmMin);
+
+          // 2. Turn dispenser ON (M8 / Pin 8 HIGH) and wait for pressure stabilization
+          let valveIsOn = false;
+          await sendValveSignal(onCmd, 'ON');
+          valveIsOn = true;
+          await new Promise(r => setTimeout(r, 60));
+
+          // 3. Physically trace every outer edge at dispensing feedrate with pre-corner valve cutoff
+          try {
+            for (let vi = 1; vi < outlinePath.length; vi++) {
+              if (!isJobRunningRef.current) throw new Error('Job Aborted');
+              const bp = outlinePath[vi];
+              const prev = outlinePath[vi - 1];
+
+              if (bp.penUp) {
+                // Disconnected edge jump (e.g. 'two-sides'): shut valve off, lift Z, jump, plunge, resume M8
+                if (valveIsOn) { await sendValveSignal(offCmd, 'OFF'); valveIsOn = false; }
+                await moveZAndWait(safeTravelHeight, activeZSpeedMmMin);
+                await moveCameraToTarget(bp.x, bp.y, activeSpeedMmMin);
+                await moveZAndWait(zWork, activeZSpeedMmMin);
+                await sendValveSignal(onCmd, 'ON');
+                valveIsOn = true;
+                await new Promise(r => setTimeout(r, 50));
+                continue;
+              }
+
+              const edgeMm = Math.hypot(bp.x - prev.x, bp.y - prev.y);
+              const isLastEdge = vi === outlinePath.length - 1;
+              if (isLastEdge && valvePullbackMm > 0 && edgeMm > valvePullbackMm + 0.15) {
+                // Stop dispensing valvePullbackMm BEFORE Corner 1 to avoid a double-glue blob
+                const ratio = (edgeMm - valvePullbackMm) / edgeMm;
+                const cutX = prev.x + (bp.x - prev.x) * ratio;
+                const cutY = prev.y + (bp.y - prev.y) * ratio;
+                const cutMs = Math.ceil(((edgeMm - valvePullbackMm) / Math.max(1, activeDispenseSpeed / 60)) * 1000);
+                await moveCameraToTarget(cutX, cutY, activeDispenseSpeed, { minWaitMs: cutMs });
+                if (valveIsOn) { await sendValveSignal(offCmd, 'OFF'); valveIsOn = false; }
+                const wipeMs = Math.ceil((valvePullbackMm / Math.max(1, activeDispenseSpeed / 60)) * 1000);
+                await moveCameraToTarget(bp.x, bp.y, activeDispenseSpeed, { minWaitMs: wipeMs });
+              } else {
+                const edgeMs = Math.ceil((edgeMm / Math.max(1, activeDispenseSpeed / 60)) * 1000);
+                await moveCameraToTarget(bp.x, bp.y, activeDispenseSpeed, { minWaitMs: edgeMs });
+              }
+            }
+          } finally {
+            // 4. Turn dispenser OFF (M9 / Pin 8 LOW) cleanly before lifting Z
+            if (valveIsOn) {
+              await sendValveSignal(offCmd, 'OFF');
+              await new Promise(r => setTimeout(r, 40));
+            }
+          }
+
+          // 5. Retract nozzle back to safe travel height
+          await moveZAndWait(safeTravelHeight, activeZSpeedMmMin);
+
           nozzleMaintenance.recordDispense();
           fluxManager?.recordDispense();
           tipCleanerManager?.recordPadDispensed();
@@ -2454,6 +2712,49 @@ export default function AutomatedDispensingPanel({
               <label>
                 Safe Travel Z (mm):
                 <input type="number" step="1" value={safeTravelHeight} onChange={e => setSafeTravelHeight(parseFloat(e.target.value))} style={{ width: '100%', marginTop: '4px' }} />
+              </label>
+              <label title="Outward clearance from component body so needle traces along the outer edge without hitting placed parts">
+                Boundary Clearance (mm):
+                <input
+                  type="number" step="0.05" min="-0.5" max="2.0"
+                  value={boundaryMarginMm}
+                  onChange={e => {
+                    const v = parseFloat(e.target.value);
+                    const next = Number.isFinite(v) ? v : 0;
+                    setBoundaryMarginMm(next);
+                    localStorage.setItem('dispenser_boundaryMarginMm', String(next));
+                  }}
+                  style={{ width: '100%', marginTop: '4px' }}
+                />
+              </label>
+              <label title="Stops valve (M9) this distance before closing the last corner to prevent a double-glue blob">
+                Pre-Corner Cutoff (mm):
+                <input
+                  type="number" step="0.05" min="0" max="1.5"
+                  value={valvePullbackMm}
+                  onChange={e => {
+                    const v = parseFloat(e.target.value);
+                    const next = Number.isFinite(v) ? Math.max(0, v) : 0;
+                    setValvePullbackMm(next);
+                    localStorage.setItem('dispenser_valvePullbackMm', String(next));
+                  }}
+                  style={{ width: '100%', marginTop: '4px' }}
+                />
+              </label>
+              <label style={{ gridColumn: '1 / -1' }}>
+                Default Edge Pattern:
+                <select
+                  value={defaultBoundaryPattern}
+                  onChange={e => {
+                    setDefaultBoundaryPattern(e.target.value);
+                    localStorage.setItem('dispenser_defaultPattern', e.target.value);
+                  }}
+                  style={{ width: '100%', marginTop: '4px', padding: '4px' }}
+                >
+                  <option value="perimeter">Full 4-Side Perimeter (Closed Loop)</option>
+                  <option value="two-sides">2 Parallel Long Sides (Dense Neighbors)</option>
+                  <option value="l-shape">L-Shape (2 Adjacent Edges)</option>
+                </select>
               </label>
               <div style={{ gridColumn: '1 / -1', background: '#161b22', border: '1px solid #30363d', borderRadius: '6px', padding: '12px', marginTop: '6px', marginBottom: '6px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '6px', flexWrap: 'wrap', gap: '6px' }}>
@@ -3186,16 +3487,196 @@ export default function AutomatedDispensingPanel({
         </div>
 
         {/* Dispense Sequence Preview & Board Info */}
-        {(currentBoardSize || boardOutline || isPnpMode) && (
+        {(currentBoardSize || boardOutline || isPnpMode || effectiveSequence.length > 0) && (
           <div className="box" style={{ marginTop: '12px' }}>
             <div className="flex-row" style={{ justifyContent: 'space-between', marginBottom: '8px' }}>
               <span>
                 {isPnpMode
-                  ? <strong style={{ color: '#3fb950' }}>PnP Mode</strong>
+                  ? <strong style={{ color: '#3fb950' }}>PnP + Gerber Component Mode</strong>
                   : <><strong>PCB Size:</strong> {(currentBoardSize?.width || 0).toFixed(1)} x {(currentBoardSize?.height || 0).toFixed(1)}mm</>}
               </span>
-              <span style={{marginRight: 8}}><strong>Total Glue Drops:</strong> {effectiveSequence.length}</span>
+              <span style={{marginRight: 8}}><strong>Components:</strong> {effectiveSequence.length}</span>
             </div>
+
+            {/* ── Interactive 2D CAD Component & Glue-Path Preview ── */}
+            {effectiveSequence.length > 0 && (() => {
+              const allComps = effectiveSequence;
+              const collisionMap = detectBoundaryCollisions(allComps, {
+                margin: boundaryMarginMm,
+                patternOverrides: compPatternOverrides,
+                defaultPattern: defaultBoundaryPattern,
+              });
+              let minX = boardOutline?.minX ?? Infinity, minY = boardOutline?.minY ?? Infinity;
+              let maxX = boardOutline?.maxX ?? -Infinity, maxY = boardOutline?.maxY ?? -Infinity;
+              for (const c of allComps) {
+                const d = getComponentDimensions(c);
+                const r = Math.hypot(d.width, d.height) * 0.6 + Math.max(0, boundaryMarginMm) + 1;
+                if (c.x - r < minX) minX = c.x - r;
+                if (c.x + r > maxX) maxX = c.x + r;
+                if (c.y - r < minY) minY = c.y - r;
+                if (c.y + r > maxY) maxY = c.y + r;
+              }
+              if (!Number.isFinite(minX) || maxX <= minX || maxY <= minY) return null;
+              const padBox = 2.0;
+              const vbX = minX - padBox, vbY = -(maxY + padBox);
+              const vbW = (maxX - minX) + padBox * 2, vbH = (maxY - minY) + padBox * 2;
+              const selComp = allComps.find(c => c.id === selectedCadCompId) || allComps[previewPadIdx] || allComps[0];
+              const selDims = selComp ? getComponentDimensions(selComp) : null;
+              return (
+                <details open style={{ marginBottom: 10 }}>
+                  <summary style={{ cursor: 'pointer', fontWeight: 600, color: collisionMap.size > 0 ? '#f85149' : '#58a6ff', fontSize: '0.88em', marginBottom: 6 }}>
+                    🗺️ 2D CAD Boundary &amp; Glue Path Preview ({allComps.length} components · clearance +{boundaryMarginMm.toFixed(2)} mm
+                    {collisionMap.size > 0 ? ` · ⚠ ${collisionMap.size} collision${collisionMap.size > 1 ? 's' : ''}` : ''})
+                  </summary>
+                  <div style={{ background: '#0d1117', border: `1px solid ${collisionMap.size > 0 ? '#f8514966' : '#30363d'}`, borderRadius: 6, padding: 8 }}>
+                    {collisionMap.size > 0 && (
+                      <div style={{ marginBottom: 6, padding: '5px 8px', background: 'rgba(248,81,73,0.12)', border: '1px solid #f85149', borderRadius: 4, color: '#ffa198', fontSize: '0.78em' }}>
+                        ⚠ <strong>{collisionMap.size} component(s)</strong> glue path comes close to a neighbor (highlighted in red). Click a red component below to switch it to <strong>2-Side</strong> or reduce Clearance.
+                      </div>
+                    )}
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap', fontSize: '0.76em' }}>
+                      <button type="button" className="btn secondary"
+                        style={{ padding: '2px 8px', borderColor: groupSelectMode ? '#58a6ff' : '#30363d', color: groupSelectMode ? '#58a6ff' : '#c9d1d9' }}
+                        onClick={() => { setGroupSelectMode(m => !m); setSelectedGroupIds(new Set()); }}>
+                        {groupSelectMode ? '✓ Multi-Select ON (click parts)' : '🔗 Select Pads to Group'}
+                      </button>
+                      {groupSelectMode && selectedGroupIds.size >= 2 && (
+                        <button type="button" className="btn primary" style={{ padding: '2px 8px' }}
+                          onClick={() => {
+                            const ids = Array.from(selectedGroupIds);
+                            setManualMergedGroups(prev => [...prev, { id: `GRP_${prev.length + 1}`, memberIds: ids }]);
+                            setSelectedGroupIds(new Set());
+                            setGroupSelectMode(false);
+                            toast.success(`Grouped ${ids.length} items into 1 component boundary.`);
+                          }}>
+                          ⊕ Group Selected ({selectedGroupIds.size})
+                        </button>
+                      )}
+                      {selComp?.isManualGroup && (
+                        <button type="button" className="btn secondary" style={{ padding: '2px 8px', color: '#f85149' }}
+                          onClick={() => {
+                            setManualMergedGroups(prev => prev.filter(g => g.id !== selComp.id));
+                            toast.info(`Ungrouped ${selComp.id}`);
+                          }}>
+                          ✂ Ungroup {selComp.id}
+                        </button>
+                      )}
+                    </div>
+                    <svg viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`} style={{ width: '100%', height: 210, display: 'block', background: '#08120c', borderRadius: 4 }}>
+                      {boardOutline && (
+                        <rect x={boardOutline.minX} y={-boardOutline.maxY} width={boardOutline.maxX - boardOutline.minX} height={boardOutline.maxY - boardOutline.minY}
+                          fill="none" stroke="#2ea043" strokeWidth={Math.max(0.08, vbW * 0.002)} strokeDasharray="0.8,0.5" opacity={0.5} />
+                      )}
+                      {(pads || []).slice(0, 1200).map((gp, gi) => {
+                        const pw = gp.width || (gp.radius ? gp.radius * 2 : 0.4);
+                        const ph = gp.height || (gp.radius ? gp.radius * 2 : 0.4);
+                        return (
+                          <rect key={gi} x={gp.x - pw / 2} y={-(gp.y + ph / 2)} width={pw} height={ph}
+                            fill="#c98a4b" opacity={0.45} />
+                        );
+                      })}
+                      {silkscreenBoxes.slice(0, 600).map((sb, si) => (
+                        <rect key={`s${si}`} x={sb.x - sb.width / 2} y={-(sb.y + sb.height / 2)} width={sb.width} height={sb.height}
+                          fill="none" stroke="#d29922" strokeWidth={Math.max(0.04, vbW * 0.0012)} strokeDasharray="0.4,0.3" opacity={0.35} />
+                      ))}
+                      {allComps.map((c, ci) => {
+                        const pat = compPatternOverrides[c.id] || defaultBoundaryPattern || 'perimeter';
+                        const bodyPts = getComponentBoundaryOffsets(c, { margin: 0, pattern: 'perimeter' });
+                        const gluePts = getComponentBoundaryOffsets(c, { margin: boundaryMarginMm, pattern: pat });
+                        const isSel = groupSelectMode ? selectedGroupIds.has(c.id) : (selComp && selComp.id === c.id);
+                        const isCol = collisionMap.has(c.id);
+                        const isEst = (c.sizeSource || 'estimate') === 'estimate';
+                        const sw = Math.max(0.06, vbW * 0.0022);
+                        const toPath = (pts) => pts.map((pt, pi) => `${(pi === 0 || pt.penUp) ? 'M' : 'L'} ${(c.x + pt.dx).toFixed(3)} ${-(c.y + pt.dy).toFixed(3)}`).join(' ');
+                        const strokeCol = isSel ? '#ffffff' : (isCol ? '#f85149' : (isEst ? '#e3b341' : '#3fb950'));
+                        return (
+                          <g key={c.id || ci} style={{ cursor: 'pointer' }} onClick={() => {
+                            if (groupSelectMode) {
+                              setSelectedGroupIds(prev => {
+                                const next = new Set(prev);
+                                if (next.has(c.id)) next.delete(c.id);
+                                else next.add(c.id);
+                                return next;
+                              });
+                            } else {
+                              setSelectedCadCompId(c.id);
+                              setPreviewPadIdx(ci);
+                            }
+                          }}>
+                            <path d={toPath(bodyPts)} fill={isSel ? 'rgba(56,139,253,0.28)' : 'rgba(56,139,253,0.12)'} stroke="#388bfd" strokeWidth={sw * 0.8} />
+                            <path d={toPath(gluePts)} fill="none" stroke={strokeCol} strokeWidth={isSel || isCol ? sw * 1.5 : sw} />
+                          </g>
+                        );
+                      })}
+                    </svg>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 6, fontSize: '0.76em', color: '#8b949e', flexWrap: 'wrap', gap: 6 }}>
+                      <span>
+                        <span style={{ color: '#c98a4b' }}>■</span> Gerber Pads &nbsp;
+                        <span style={{ color: '#388bfd' }}>□</span> Body &nbsp;
+                        <span style={{ color: '#3fb950' }}>□</span> Glue Path &nbsp;
+                        <span style={{ color: '#e3b341' }}>□</span> Estimated &nbsp;
+                        <span style={{ color: '#f85149' }}>□</span> Collision
+                      </span>
+                      {selComp && collisionMap.has(selComp.id) && (
+                        <span style={{ color: '#f85149', fontFamily: 'monospace' }}>
+                          ⚠ Overlaps: {collisionMap.get(selComp.id).collidesWith.join(', ')}
+                        </span>
+                      )}
+                    </div>
+                    {selComp && selDims && (
+                      <div style={{ marginTop: 8, padding: '8px', background: '#161b22', borderRadius: 5, border: '1px solid #30363d', display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: '0.78em' }}>
+                        <strong style={{ color: '#e6edf3' }}>{selComp.id}</strong>
+                        <span style={{ color: '#8b949e' }}>({selComp.pkg || selDims.sizeSource})</span>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 4, color: '#c9d1d9' }}>
+                          W:
+                          <input type="number" step="0.1" min="0.3"
+                            value={Number(selDims.width.toFixed(2))}
+                            onChange={e => {
+                              const w = parseFloat(e.target.value);
+                              if (w > 0.2) setCompSizeOverrides(prev => ({ ...prev, [selComp.id]: { ...prev[selComp.id], width: w, height: prev[selComp.id]?.height ?? selDims.height } }));
+                            }}
+                            style={{ width: 58, padding: '2px 4px', background: '#0d1117', color: '#fff', border: '1px solid #30363d', borderRadius: 3 }}
+                          />
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 4, color: '#c9d1d9' }}>
+                          H:
+                          <input type="number" step="0.1" min="0.3"
+                            value={Number(selDims.height.toFixed(2))}
+                            onChange={e => {
+                              const h = parseFloat(e.target.value);
+                              if (h > 0.2) setCompSizeOverrides(prev => ({ ...prev, [selComp.id]: { ...prev[selComp.id], width: prev[selComp.id]?.width ?? selDims.width, height: h } }));
+                            }}
+                            style={{ width: 58, padding: '2px 4px', background: '#0d1117', color: '#fff', border: '1px solid #30363d', borderRadius: 3 }}
+                          />
+                        </label>
+                        <label style={{ display: 'flex', alignItems: 'center', gap: 4, color: '#c9d1d9' }}>
+                          Rot°:
+                          <input type="number" step="15"
+                            value={selComp.rotation || 0}
+                            onChange={e => {
+                              const rot = parseFloat(e.target.value) || 0;
+                              setCompSizeOverrides(prev => ({ ...prev, [selComp.id]: { ...prev[selComp.id], rotation: rot } }));
+                            }}
+                            style={{ width: 54, padding: '2px 4px', background: '#0d1117', color: '#fff', border: '1px solid #30363d', borderRadius: 3 }}
+                          />
+                        </label>
+                        {selComp.pkg && (
+                          <button type="button" className="btn secondary"
+                            style={{ fontSize: '0.92em', padding: '3px 8px', color: '#3fb950', borderColor: '#238636' }}
+                            onClick={() => {
+                              savePackageToLibrary(selComp.pkg, selDims.width, selDims.height);
+                              setPackageLibVersion(v => v + 1);
+                              toast.success(`Saved ${selComp.pkg} (${selDims.width.toFixed(2)}×${selDims.height.toFixed(2)} mm) to Package Library`);
+                            }}>
+                            💾 Save {selComp.pkg}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </details>
+              );
+            })()}
 
             {isPnpMode && sideFilteredComponents.length > 0 && (
               <details open>
@@ -3256,20 +3737,25 @@ export default function AutomatedDispensingPanel({
                         <th style={{ padding: '4px 8px', borderBottom: '1px solid #30363d', color: '#8b949e' }}>Side</th>
                         <th style={{ padding: '4px 8px', borderBottom: '1px solid #30363d', color: '#ce93d8' }}>Outline (W×H)</th>
                         <th style={{ padding: '4px 8px', borderBottom: '1px solid #30363d', color: '#00c49a' }}>Perimeter</th>
+                        <th style={{ padding: '4px 8px', borderBottom: '1px solid #30363d', color: '#58a6ff' }}>Pattern</th>
                       </tr>
                     </thead>
                     <tbody>
                       {sideFilteredComponents.map(comp => {
                         const excluded = pnpExcluded.has(comp.id);
-                        const compDim = getComponentDimensions(comp);
-                        const bOffsets = getComponentBoundaryOffsets(comp);
+                        const activeComp = filteredPnpComponents.find(fc => fc.id === comp.id) || comp;
+                        const pat = compPatternOverrides[comp.id] || defaultBoundaryPattern || 'perimeter';
+                        const compDim = getComponentDimensions(activeComp);
+                        const bOffsets = getComponentBoundaryOffsets(activeComp, { margin: boundaryMarginMm, pattern: pat });
                         const perim = calculatePerimeterLength(bOffsets);
                         return (
                           <tr key={comp.id}
+                            onClick={() => setSelectedCadCompId(comp.id)}
                             style={{
                               borderBottom: '1px solid #21262d',
                               opacity: excluded ? 0.4 : 1,
-                              background: excluded ? 'rgba(248,81,73,0.05)' : 'transparent',
+                              background: selectedCadCompId === comp.id ? 'rgba(56,139,253,0.12)' : (excluded ? 'rgba(248,81,73,0.05)' : 'transparent'),
+                              cursor: 'pointer',
                             }}>
                             <td style={{ padding: '4px 6px' }}>
                               <input type="checkbox"
@@ -3289,6 +3775,26 @@ export default function AutomatedDispensingPanel({
                             </td>
                             <td style={{ padding: '4px 8px', fontFamily: 'monospace', color: excluded ? '#555' : '#00c49a' }}>
                               {excluded ? '—' : `${perim.toFixed(2)} mm`}
+                            </td>
+                            <td style={{ padding: '4px 6px' }} onClick={e => e.stopPropagation()}>
+                              <select
+                                value={compPatternOverrides[comp.id] || ''}
+                                onChange={e => {
+                                  const val = e.target.value;
+                                  setCompPatternOverrides(prev => {
+                                    const next = { ...prev };
+                                    if (!val) delete next[comp.id];
+                                    else next[comp.id] = val;
+                                    return next;
+                                  });
+                                }}
+                                style={{ background: '#161b22', color: '#c9d1d9', border: '1px solid #30363d', borderRadius: 3, fontSize: '0.88em', padding: '1px 4px' }}
+                              >
+                                <option value="">Default ({defaultBoundaryPattern})</option>
+                                <option value="perimeter">4-Side</option>
+                                <option value="two-sides">2-Side</option>
+                                <option value="l-shape">L-Shape</option>
+                              </select>
                             </td>
                           </tr>
                         );

@@ -408,3 +408,97 @@ export function extractPadsWithPanel(gerberText) {
 
   return { pads: conv(basePads), allPads: conv([...basePads, ...srPads]), panel: detectedPanel };
 }
+
+/**
+ * Extract closed rectangular component courtyard / silkscreen boxes from a Gerber silkscreen/fab layer.
+ * Filters out tiny text strokes (<0.6mm) and outer board borders (>45mm).
+ * Returns [{ x, y, width, height, side }] in mm.
+ */
+export function extractSilkscreenBoxesMm(gerberText, side = 'top') {
+  if (!gerberText || typeof gerberText !== 'string') return [];
+
+  let units = 'mm';
+  let zeroSupp = 'L';
+  let xInt = 2, xDec = 4, yInt = 2, yDec = 4;
+
+  gerberText.replace(/%(?!(?:TO|TA|TD))[^%]*%/g, (block) => {
+    const mo = block.match(/%MO(IN|MM)\*%/i);
+    if (mo) units = mo[1].toLowerCase() === 'in' ? 'in' : 'mm';
+    const fs = block.match(/%FS([LT])([AI])X(\d)(\d)Y(\d)(\d)\*%/i);
+    if (fs) { zeroSupp = fs[1].toUpperCase(); xInt = +fs[3]; xDec = +fs[4]; yInt = +fs[5]; yDec = +fs[6]; }
+    return '';
+  });
+
+  const decode = (numStr, intD, decD) => {
+    if (!numStr) return 0;
+    const sign = numStr.startsWith('-') ? -1 : 1;
+    const digits = numStr.replace(/^[-+]/, '');
+    const total = intD + decD;
+    const padded = zeroSupp === 'L' ? digits.padStart(total, '0') : digits.padEnd(total, '0');
+    const val = parseInt(padded, 10) / Math.pow(10, decD);
+    return sign * (Number.isFinite(val) ? val : 0);
+  };
+
+  const scale = units === 'in' ? IN2MM : 1.0;
+  const clean = gerberText.replace(/%[^%]*%/g, '');
+  const tokens = clean.split('*').map(s => s.trim()).filter(Boolean);
+
+  let curX = 0, curY = 0, curD = 2;
+  let poly = [];
+  const boxes = [];
+
+  const flushPoly = () => {
+    if (poly.length >= 4 && poly.length <= 24) {
+      const s = poly[0], e = poly[poly.length - 1];
+      const closed = Math.hypot(e.x - s.x, e.y - s.y) <= 0.25;
+      if (closed) {
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const p of poly) {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        }
+        const w = maxX - minX;
+        const h = maxY - minY;
+        if (w >= 0.6 && h >= 0.6 && w <= 45 && h <= 45) {
+          boxes.push({
+            x: (minX + maxX) / 2,
+            y: (minY + maxY) / 2,
+            width: parseFloat(w.toFixed(3)),
+            height: parseFloat(h.toFixed(3)),
+            side,
+          });
+        }
+      }
+    }
+    poly = [];
+  };
+
+  for (const t of tokens) {
+    if (/^M0?2$/i.test(t)) break;
+    const md = t.match(/D0?([123])$/i);
+    if (md) curD = +md[1];
+
+    if (/[XY]/i.test(t)) {
+      const mx = t.match(/X([-+]?\d+)/i);
+      const my = t.match(/Y([-+]?\d+)/i);
+      const nx = mx ? decode(mx[1], xInt, xDec) * scale : curX;
+      const ny = my ? decode(my[1], yInt, yDec) * scale : curY;
+
+      if (curD === 2) {
+        flushPoly();
+        poly = [{ x: nx, y: ny }];
+      } else if (curD === 1) {
+        if (poly.length === 0) poly = [{ x: curX, y: curY }];
+        poly.push({ x: nx, y: ny });
+      } else {
+        flushPoly();
+      }
+      curX = nx;
+      curY = ny;
+    }
+  }
+  flushPoly();
+  return boxes;
+}

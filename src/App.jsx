@@ -144,6 +144,7 @@ export default function App() {
   const [padDistances, setPadDistances] = useState([]);
   const [generatedPath, setGeneratedPath] = useState(null);
   const [pathType, setPathType] = useState('direct');
+  const [componentOverlays, setComponentOverlays] = useState([]);
 
   const cameraPanelRef = useRef(null);
 
@@ -1377,8 +1378,105 @@ export default function App() {
     } else {
       ensureGroup("overlay-ghost");
     }
+
+    // ── Component Body & Glue Perimeter Overlays on Main PCB SVG ──────────
+    const gc = ensureGroup("overlay-components");
+    if (gc && Array.isArray(componentOverlays) && componentOverlays.length > 0) {
+      const strokeBase = (1 / geom.mmPerUnit);
+      for (const comp of componentOverlays) {
+        if (typeof comp.x !== 'number' || typeof comp.y !== 'number') continue;
+        const src = String(comp.sizeSource || '').toLowerCase();
+        // Color-code component body by data source / size confidence
+        const bodyColor = comp.isSelected
+          ? '#ffffff'
+          : (src === 'silkscreen' || src === 'manual_group')
+            ? '#d500f9'
+            : (src === 'estimate')
+              ? '#ffab00'
+              : '#00e5ff';
+
+        // 1. Draw Component Body Fill + Outline (with inline fallback so a label never renders without a box)
+        const makeFallbackBox = (extraMargin = 0) => {
+          const fw = Math.max(0.4, (Number.isFinite(comp.width) && comp.width > 0.05 ? comp.width : 1.6) + extraMargin * 2);
+          const fh = Math.max(0.4, (Number.isFinite(comp.height) && comp.height > 0.05 ? comp.height : 0.8) + extraMargin * 2);
+          const rad = ((Number.isFinite(Number(comp.rotation)) ? Number(comp.rotation) : 0) * Math.PI) / 180;
+          const c = Math.cos(rad), s = Math.sin(rad);
+          const fRot = (dx, dy) => ({ dx: dx * c - dy * s, dy: dx * s + dy * c });
+          return [fRot(-fw / 2, -fh / 2), fRot(fw / 2, -fh / 2), fRot(fw / 2, fh / 2), fRot(-fw / 2, fh / 2), fRot(-fw / 2, -fh / 2)];
+        };
+        const hasSpan = (arr) => {
+          if (!arr || arr.length < 2) return false;
+          let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+          for (const p of arr) {
+            if (p.dx < minX) minX = p.dx;
+            if (p.dx > maxX) maxX = p.dx;
+            if (p.dy < minY) minY = p.dy;
+            if (p.dy > maxY) maxY = p.dy;
+          }
+          return (maxX - minX) > 0.05 && (maxY - minY) > 0.05;
+        };
+        const rawValidBody = Array.isArray(comp.bodyOffsets)
+          ? comp.bodyOffsets.filter(pt => pt && Number.isFinite(pt.dx) && Number.isFinite(pt.dy))
+          : [];
+        const validBody = (rawValidBody.length >= 3 && hasSpan(rawValidBody)) ? rawValidBody : makeFallbackBox(0);
+        if (validBody.length >= 3) {
+          const pts = validBody
+            .map(pt => mmToCurrentUnits({ x: comp.x + pt.dx, y: comp.y + pt.dy }))
+            .map(u => `${u.x},${u.y}`)
+            .join(' ');
+          const poly = document.createElementNS(NS, "polygon");
+          poly.setAttribute("points", pts);
+          poly.setAttribute("fill", bodyColor);
+          poly.setAttribute("fill-opacity", comp.isSelected ? "0.28" : "0.18");
+          poly.setAttribute("stroke", bodyColor);
+          poly.setAttribute("stroke-width", strokeBase * (comp.isSelected ? 0.16 : 0.10));
+          poly.setAttribute("pointer-events", "none");
+          gc.appendChild(poly);
+        }
+
+        // 2. Draw Outer Glue Dispensing Perimeter Path
+        const rawValidGlue = Array.isArray(comp.glueOffsets)
+          ? comp.glueOffsets.filter(pt => pt && Number.isFinite(pt.dx) && Number.isFinite(pt.dy))
+          : [];
+        const validGlue = (rawValidGlue.length >= 2 && hasSpan(rawValidGlue)) ? rawValidGlue : makeFallbackBox(0.25);
+        if (validGlue.length >= 2) {
+          const glueColor = comp.hasCollision ? '#ff1744' : (comp.isSelected ? '#ffffff' : '#00e676');
+          let dStr = '';
+          validGlue.forEach((pt, idx) => {
+            const u = mmToCurrentUnits({ x: comp.x + pt.dx, y: comp.y + pt.dy });
+            dStr += `${(idx === 0 || pt.penUp) ? 'M' : 'L'} ${u.x} ${u.y} `;
+          });
+          const path = document.createElementNS(NS, "path");
+          path.setAttribute("d", dStr.trim());
+          path.setAttribute("fill", "none");
+          path.setAttribute("stroke", glueColor);
+          path.setAttribute("stroke-width", strokeBase * (comp.isSelected || comp.hasCollision ? 0.20 : 0.13));
+          path.setAttribute("stroke-linecap", "round");
+          path.setAttribute("stroke-linejoin", "round");
+          path.setAttribute("pointer-events", "none");
+          gc.appendChild(path);
+        }
+
+        // 3. Draw Component Ref Label
+        if (comp.id) {
+          const uc = mmToCurrentUnits({ x: comp.x, y: comp.y });
+          const lbl = document.createElementNS(NS, "text");
+          lbl.setAttribute("x", uc.x);
+          lbl.setAttribute("y", uc.y);
+          lbl.setAttribute("fill", bodyColor);
+          lbl.setAttribute("font-size", Math.max(strokeBase * 0.45, Math.min(strokeBase * 1.1, strokeBase * Math.min(comp.width || 1.5, comp.height || 1.2) * 0.5)));
+          lbl.setAttribute("font-family", "monospace");
+          lbl.setAttribute("font-weight", "bold");
+          lbl.setAttribute("text-anchor", "middle");
+          lbl.setAttribute("dominant-baseline", "central");
+          lbl.setAttribute("pointer-events", "none");
+          lbl.textContent = comp.id;
+          gc.appendChild(lbl);
+        }
+      }
+    }
     // livePreview.machinePosition removed from deps — crosshair drawn separately via rAF
-  }, [multiSelectMode, selectedMm, fiducials, xf, selectedOrigin, generatedPath, pads, getSvgEl, getSvgGeom, livePreview.isActive, livePreview.currentPadIndex, livePreview.completedPads, dispensingSequence, showPasteDots, nozzleDia, side, boardOutline, fiducialDetectionResult]);
+  }, [multiSelectMode, selectedMm, fiducials, xf, selectedOrigin, generatedPath, pads, getSvgEl, getSvgGeom, livePreview.isActive, livePreview.currentPadIndex, livePreview.completedPads, dispensingSequence, showPasteDots, nozzleDia, side, boardOutline, fiducialDetectionResult, componentOverlays]);
 
   const hexToRgba = (hex, a = 0.3) => {
     const h = hex.replace("#", "");
@@ -2811,6 +2909,8 @@ export default function App() {
               <AutomatedDispensingPanel
                 side={side}
                 pads={pads}
+                layers={layers}
+                onComponentOverlaysChange={setComponentOverlays}
                 dispensingSequencer={dispensingSequencer}
                 dispensingSequence={dispensingSequence}
                 safeSequence={safeSequence}

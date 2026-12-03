@@ -32,7 +32,7 @@ export function parsePnpCsv(csvText) {
       'size y', 'sizey', 'size-y', 'y size', 'breadth', 'depth'
     ),
     size: findCol('size', 'body size', 'bodysize', 'package size'),
-    rotation: findCol('rotation', 'rot', 'angle', 'orient', 'orientation'),
+    rotation: findCol('rotation', 'rotation(deg)', 'rotation (deg)', 'rot', 'angle', 'angle(deg)', 'angle (deg)', 'orient', 'orientation', 'theta', 'r'),
   };
 
   if (colMap.x === -1 || colMap.y === -1) {
