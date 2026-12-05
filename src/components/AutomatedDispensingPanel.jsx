@@ -11,7 +11,7 @@ import { getZOffsetForPoint } from './BedCalibrationPanel.jsx';
 import { NozzleMaintenanceManager } from '../lib/maintenance/nozzleMaintenance.js';
 import MaintenanceManager from './MaintenanceManager.jsx';
 import {
-  SPC_KEY, spcLoad, spcAppend, parsePnpCsv,
+  SPC_KEY, spcLoad, spcAppend, parsePnpCsv, parseLdpFile, matchGerberPadsToLdp,
   detectDnpComponents, autoComputePnpOffset, getComponentBoundaryOffsets, getComponentDimensions, calculatePerimeterLength,
   detectPanelFromFiducials, groupPadsIntoComponents, computePadsBoundingBox, matchGerberPadsToPnpComponents,
   detectBoundaryCollisions, savePackageToLibrary,
@@ -156,9 +156,11 @@ export default function AutomatedDispensingPanel({
   const [batchHistory, setBatchHistory] = useState([]);
   const [showBatchReport, setShowBatchReport] = useState(false);
 
-  // Pick & Place CSV import state
+  // Pick & Place CSV / LDP import state
   const [pnpComponents, setPnpComponents] = useState([]);
   const [pnpFile, setPnpFile] = useState('');
+  const [ldpMap, setLdpMap] = useState(() => new Map());
+  const [ldpFile, setLdpFile] = useState('');
   const [pnpSideFilter, setPnpSideFilter] = useState('top');
   const [glueDotVolUl, setGlueDotVolUl] = useState(0.005);
   const [pnpFlipY, setPnpFlipY] = useState(false);
@@ -366,12 +368,23 @@ export default function AutomatedDispensingPanel({
       }
     }
 
-    // Pre-assign unlabeled Gerber pads via Voronoi nearest-owner matching
+    // Pre-assign Gerber pads using exact .ldp pad ownership first, then Voronoi fallback
+    const ldpMatchedByKey = matchGerberPadsToLdp(ldpMap, pads || [], pnpOffsetX, pnpOffsetY, pnpFlipY);
     const voronoiMap = matchGerberPadsToPnpComponents(activeBase, pads || []);
 
     return activeBase.map(base => {
       if (base.sizeSource === 'manual') return base;
       const key = String(base.id || base.componentIdentifier || '').toUpperCase();
+      const ldpPads = ldpMatchedByKey.get(key);
+      if (ldpPads && ldpPads.length >= 1) {
+        return {
+          ...base,
+          memberPads: ldpPads,
+          padCount: ldpPads.length,
+          sizeSource: (base.sizeSource === 'csv' || base.sizeSource === 'footprint') ? base.sizeSource : 'gerber',
+          centerMethod: 'ldp+gerber_locked',
+        };
+      }
       const gerber = gerberComponentsById.get(key);
       if (gerber && Array.isArray(gerber.memberPads) && gerber.memberPads.length >= 1 && Math.hypot(gerber.x - base.x, gerber.y - base.y) <= 2.5) {
         return {
@@ -410,7 +423,7 @@ export default function AutomatedDispensingPanel({
       }
       return base;
     });
-  }, [sideFilteredComponents, pnpExcluded, pnpOffsetX, pnpOffsetY, pnpFlipY, gerberComponentsById, pads, silkscreenBoxes, compSizeOverrides, packageLibVersion]);
+  }, [sideFilteredComponents, pnpExcluded, pnpOffsetX, pnpOffsetY, pnpFlipY, gerberComponentsById, pads, silkscreenBoxes, compSizeOverrides, packageLibVersion, ldpMap]);
 
   // Nearest-neighbor reorder of active components (same set, cheaper travel path)
   const optimizedPnpComponents = useMemo(() => {
@@ -3069,21 +3082,39 @@ export default function AutomatedDispensingPanel({
             </div>
           </details>
 
-          {/* ── Pick & Place CSV Import ─────────────────────────────── */}
-          <details style={{ marginTop: 14 }} open={isPnpMode}>
-            <summary style={{ cursor: 'pointer', fontWeight: 600, color: isPnpMode ? '#3fb950' : '#58a6ff', fontSize: '0.9em', userSelect: 'none' }}>
-              {isPnpMode ? '✓ PnP Import Active' : '📦 Pick & Place Import'}
+          {/* ── Pick & Place CSV / LDP Import ───────────────────────── */}
+          <details style={{ marginTop: 14 }} open={isPnpMode || Boolean(ldpFile)}>
+            <summary style={{ cursor: 'pointer', fontWeight: 600, color: (isPnpMode || ldpFile) ? '#3fb950' : '#58a6ff', fontSize: '0.9em', userSelect: 'none' }}>
+              {isPnpMode ? '✓ PnP / LDP Import Active' : '📦 Pick & Place / LDP Import'}
             </summary>
             <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
               <label style={{ fontSize: '0.85em' }}>
-                CSV File:
+                CSV or .LDP File:
                 <input
                   type="file"
-                  accept=".csv,.txt"
+                  accept=".csv,.txt,.ldp"
                   onChange={async e => {
                     const file = e.target.files[0];
                     if (!file) return;
                     const text = await file.text();
+                    if (/\.ldp$/i.test(file.name)) {
+                      const parsed = parseLdpFile(text, file.name);
+                      if (parsed.components.length === 0) {
+                        toast.error('No component pads found in .ldp file.');
+                        return;
+                      }
+                      setLdpMap(parsed.ldpMap);
+                      setLdpFile(file.name);
+                      if (pnpComponents.length === 0) {
+                        setPnpComponents(parsed.components);
+                        setPnpFile(file.name);
+                        setPnpExcluded(new Set());
+                        setPnpOffsetX(0);
+                        setPnpOffsetY(0);
+                      }
+                      toast.success(`LDP loaded: ${parsed.components.length} components, ${parsed.padCount} pads locked`);
+                      return;
+                    }
                     const comps = parsePnpCsv(text, file.name);
                     if (comps.length === 0) {
                       toast.error('No components found. Check that the CSV has X/Y columns and at least one data row.');
@@ -3318,10 +3349,15 @@ export default function AutomatedDispensingPanel({
                   <button
                     className="btn secondary"
                     style={{ fontSize: '0.82em' }}
-                    onClick={() => { setPnpComponents([]); setPnpFile(''); setPnpFlipY(false); setPnpOffsetX(0); setPnpOffsetY(0); setPnpExcluded(new Set()); setPnpPanelRows(1); setPnpPanelCols(1); setPnpPanelStepX(0); setPnpPanelStepY(0); }}
+                    onClick={() => { setPnpComponents([]); setPnpFile(''); setLdpMap(new Map()); setLdpFile(''); setPnpFlipY(false); setPnpOffsetX(0); setPnpOffsetY(0); setPnpExcluded(new Set()); setPnpPanelRows(1); setPnpPanelCols(1); setPnpPanelStepX(0); setPnpPanelStepY(0); }}
                   >
-                    ✕ Clear PnP Import (revert to Gerber pads)
+                    ✕ Clear PnP / LDP Import (revert to Gerber pads)
                   </button>
+                  {ldpFile && ldpFile !== pnpFile && (
+                    <div style={{ fontSize: '0.8em', color: '#58a6ff', padding: '3px 8px', background: 'rgba(88,166,255,0.08)', border: '1px solid #58a6ff44', borderRadius: 4 }}>
+                      ✓ LDP Pad Lock: {ldpFile} ({ldpMap.size} components)
+                    </div>
+                  )}
                 </>
               )}
               <small style={{ color: '#8b949e', fontSize: '0.78em' }}>

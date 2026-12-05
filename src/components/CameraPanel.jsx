@@ -136,13 +136,6 @@ export default function CameraPanel({
   const rafRef = useRef(0);
   const machinePositionRef = useRef(machinePosition);
 
-  // Formula: ΔX = machine − crosshair,  ΔY = machine − crosshair
-  const [cameraOffset, setCameraOffset] = useState(() => {
-    try { return JSON.parse(localStorage.getItem("cameraOffset") || "null") || { dx: 0, dy: 0 }; }
-    catch { return { dx: 0, dy: 0 }; }
-  });
-  useEffect(() => { localStorage.setItem("cameraOffset", JSON.stringify(cameraOffset)); }, [cameraOffset]);
-
   const [nozzleDia, setNozzleDia] = useState(() => {
     try { return JSON.parse(localStorage.getItem("nozzleDia") || "0.6"); }
     catch { return 0.6; }
@@ -150,10 +143,10 @@ export default function CameraPanel({
   useEffect(() => { localStorage.setItem("nozzleDia", JSON.stringify(nozzleDia)); }, [nozzleDia]);
 
   // Ref to hold latest props for stale-closure avoidance in setInterval
-  const latestPropsRef = useRef({ fiducials, onUpdateFiducials, activeBoardName, panelBoards, setPanelBoards, pixelsPerMm, setPixelsPerMm, effectiveOrigin, pads, cameraOffset: { dx: 0, dy: 0 }, fidActiveId, setFidActiveId, panelRailFiducials, setPanelRailFiducials, onAdvanceArmedFid, xf, panelXf });
+  const latestPropsRef = useRef({ fiducials, onUpdateFiducials, activeBoardName, panelBoards, setPanelBoards, pixelsPerMm, setPixelsPerMm, effectiveOrigin, pads, fidActiveId, setFidActiveId, panelRailFiducials, setPanelRailFiducials, onAdvanceArmedFid, xf, panelXf });
   useEffect(() => {
-    latestPropsRef.current = { fiducials, onUpdateFiducials, activeBoardName, panelBoards, setPanelBoards, pixelsPerMm, setPixelsPerMm, effectiveOrigin, pads, cameraOffset, fidActiveId, setFidActiveId, panelRailFiducials, setPanelRailFiducials, onAdvanceArmedFid, xf, panelXf };
-  }, [fiducials, onUpdateFiducials, activeBoardName, panelBoards, setPanelBoards, pixelsPerMm, setPixelsPerMm, effectiveOrigin, pads, cameraOffset, fidActiveId, setFidActiveId, panelRailFiducials, setPanelRailFiducials, onAdvanceArmedFid, xf, panelXf]);
+    latestPropsRef.current = { fiducials, onUpdateFiducials, activeBoardName, panelBoards, setPanelBoards, pixelsPerMm, setPixelsPerMm, effectiveOrigin, pads, fidActiveId, setFidActiveId, panelRailFiducials, setPanelRailFiducials, onAdvanceArmedFid, xf, panelXf };
+  }, [fiducials, onUpdateFiducials, activeBoardName, panelBoards, setPanelBoards, pixelsPerMm, setPixelsPerMm, effectiveOrigin, pads, fidActiveId, setFidActiveId, panelRailFiducials, setPanelRailFiducials, onAdvanceArmedFid, xf, panelXf]);
 
   const [streamOn, setStreamOn] = useState(false);
   const [streamKey, setStreamKey] = useState(() => Date.now());
@@ -803,11 +796,9 @@ export default function CameraPanel({
           if (data && data.best_circle) {
             const dx = data.offset_dx;
             const dy = data.offset_dy;
-            const realNozzleX = machinePositionRef.current.x + (cameraOffset?.dx || 0);
-            const realNozzleY = machinePositionRef.current.y + (cameraOffset?.dy || 0);
             return {
-              x: realNozzleX + dx,
-              y: realNozzleY + dy,
+              x: machinePositionRef.current.x + dx,
+              y: machinePositionRef.current.y + dy,
               confidence: 1.0
             };
           }
@@ -834,12 +825,9 @@ export default function CameraPanel({
               const dx = detectedCoord.x - crosshairCoord.x;
               const dy = detectedCoord.y - crosshairCoord.y;
 
-              const realNozzleX = machinePositionRef.current.x + (cameraOffset?.dx || 0);
-              const realNozzleY = machinePositionRef.current.y + (cameraOffset?.dy || 0);
-
               return {
-                x: realNozzleX + dx,
-                y: realNozzleY + dy,
+                x: machinePositionRef.current.x + dx,
+                y: machinePositionRef.current.y + dy,
                 confidence: detected.confidence
               };
             }
@@ -853,7 +841,7 @@ export default function CameraPanel({
     };
 
     return () => delete window.__SNAP_FIDUCIAL_MACHINE_COORD__;
-  }, [streamOn, pythonMode, cameraOffset, pixelsPerMm, fiducialDetector, getMachineCoordinateFromPixel]);
+  }, [streamOn, pythonMode, pixelsPerMm, fiducialDetector, getMachineCoordinateFromPixel]);
 
   // --- PAD OFFSET BRIDGE FOR VISUAL SERVO (browser fallback) ---
   // AutomatedDispensingPanel calls window.__DETECT_PAD_OFFSET__() when the
@@ -945,9 +933,8 @@ export default function CameraPanel({
       return;
     }
 
-    const camOff = cProps.cameraOffset || { dx: 0, dy: 0 };
-    const camX = parseFloat((machPos.x - (camOff.dx || 0)).toFixed(3));
-    const camY = parseFloat((machPos.y - (camOff.dy || 0)).toFixed(3));
+    const camX = parseFloat(machPos.x.toFixed(3));
+    const camY = parseFloat(machPos.y.toFixed(3));
 
     const curPos = machinePositionRef.current || { x: 0, y: 0 };
     const dist = Math.hypot(camX - curPos.x, camY - curPos.y);
@@ -1465,10 +1452,9 @@ export default function CameraPanel({
       } catch {}
     }
     const machPos = machinePositionRef.current || machinePosition || { x: 0, y: 0 };
-    const camOffset = cameraOffset || { dx: 0, dy: 0 };
     const savedCoord = {
-      x: parseFloat((machPos.x + (camOffset.dx || 0)).toFixed(3)),
-      y: parseFloat((machPos.y + (camOffset.dy || 0)).toFixed(3))
+      x: parseFloat(machPos.x.toFixed(3)),
+      y: parseFloat(machPos.y.toFixed(3))
     };
     saveFiducialCoordinate(savedCoord, 1.0);
     toast.success(`Saved position X:${savedCoord.x.toFixed(3)}, Y:${savedCoord.y.toFixed(3)} for ${fidActiveId || 'fiducial'}`);
@@ -1505,9 +1491,8 @@ export default function CameraPanel({
   const handleJogToDesignPos = async (designCoord) => {
     if (!designCoord || !window.serial?.writeLine) return;
     try {
-      const camOff = cameraOffset || { dx: 0, dy: 0 };
-      const targetX = designCoord.x - (camOff.dx || 0);
-      const targetY = designCoord.y - (camOff.dy || 0);
+      const targetX = designCoord.x;
+      const targetY = designCoord.y;
       await window.serial.writeLine(fw.absMode);
       await window.serial.writeLine(`G1 X${targetX.toFixed(3)} Y${targetY.toFixed(3)} F300`);
       toast.info(`Moving machine head near design position (${designCoord.x.toFixed(2)}, ${designCoord.y.toFixed(2)})...`);
@@ -1647,8 +1632,8 @@ export default function CameraPanel({
           const visionLocked = data.locked === true && (data.confidence || 0) >= 0.50;
           if (!visionLocked && cProps.pads && cProps.pads.length > 0) {
             const currentMachine = machinePositionRef.current || { x: 0, y: 0 };
-            const candidateMachX = currentMachine.x + (cameraOffset?.dx || 0) + dx;
-            const candidateMachY = currentMachine.y + (cameraOffset?.dy || 0) + dy;
+            const candidateMachX = currentMachine.x + dx;
+            const candidateMachY = currentMachine.y + dy;
 
             // Fiducial copper pads in Gerber must not count as "component pads"
             const fidDesigns = getFullFiducialSequence(cProps)
@@ -1707,8 +1692,7 @@ export default function CameraPanel({
                 servoStateRef.current = { phase: 'converged', lockedAt: { x: machPos.x, y: machPos.y } };
                 convergenceCountRef.current = 0;
                 hasJoggedInCycleRef.current = false; // reset for next fiducial
-                const camOffset = cameraOffset || { dx: 0, dy: 0 };
-                const savedCoord = { x: machPos.x + camOffset.dx, y: machPos.y + camOffset.dy };
+                const savedCoord = { x: machPos.x, y: machPos.y };
                 saveFiducialCoordinate(savedCoord, 1.0);
                 console.log(`[PyServo] ✅ Converged (${CONVERGE_STABLE_FRAMES} stable frames). Saved X${savedCoord.x.toFixed(3)} Y${savedCoord.y.toFixed(3)}`);
               } else {
@@ -1958,8 +1942,7 @@ export default function CameraPanel({
       const dy = parseFloat(data.offset_dy.toFixed(4));
       console.log(`[SnapToFiducial] Centroid offset ΔX:${dx} ΔY:${dy} mm`);
 
-      const camOffset = cameraOffset || { dx: 0, dy: 0 };
-      const snapCoord = { x: machPos.x + camOffset.dx, y: machPos.y + camOffset.dy };
+      const snapCoord = { x: machPos.x, y: machPos.y };
       const CORR_DIST = 8; // mm — within this radius of last auto-save = correction, not new slot
 
       if (Math.abs(dx) < 0.005 && Math.abs(dy) < 0.005) {
@@ -2206,8 +2189,8 @@ export default function CameraPanel({
             const activeFid = allAvailableFids.find(f => (f.uniqueKey || f.id) === fidActiveId) || allAvailableFids[0] || null;
             const curMach = machinePositionRef.current || machinePosition || { x: 0, y: 0 };
             const effectiveCur = {
-              x: parseFloat((curMach.x + (cameraOffset?.dx || 0)).toFixed(3)),
-              y: parseFloat((curMach.y + (cameraOffset?.dy || 0)).toFixed(3))
+              x: parseFloat(curMach.x.toFixed(3)),
+              y: parseFloat(curMach.y.toFixed(3))
             };
 
             const desPos = activeFid?.design;
@@ -2426,32 +2409,6 @@ export default function CameraPanel({
                 ))}
               </div>
             </label>
-            <div style={{ width: '1px', height: '30px', background: '#dee2e6', margin: '0 4px' }}></div>
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: '0.85em' }}>
-              <span style={{ color: '#6c757d' }}>ΔX (mm)</span>
-              <input
-                type="number" step="0.001"
-                value={cameraOffset.dx}
-                onChange={e => setCameraOffset(o => ({ ...o, dx: parseFloat(e.target.value) || 0 }))}
-                style={{ width: 80, padding: '3px 6px', borderRadius: 4, border: '1px solid #ced4da', fontFamily: 'monospace' }}
-              />
-            </label>
-            <label style={{ display: 'flex', flexDirection: 'column', gap: 2, fontSize: '0.85em' }}>
-              <span style={{ color: '#6c757d' }}>ΔY (mm)</span>
-              <input
-                type="number" step="0.001"
-                value={cameraOffset.dy}
-                onChange={e => setCameraOffset(o => ({ ...o, dy: parseFloat(e.target.value) || 0 }))}
-                style={{ width: 80, padding: '3px 6px', borderRadius: 4, border: '1px solid #ced4da', fontFamily: 'monospace' }}
-              />
-            </label>
-            <button
-              className="btn sm secondary"
-              style={{ alignSelf: 'flex-end', marginBottom: 2 }}
-              onClick={() => setCameraOffset({ dx: 0, dy: 0 })}
-            >
-              Reset
-            </button>
           </div>
           <small style={{ fontSize: '11px', color: '#6c757d', display: 'block', marginTop: 5 }}>
             Run <b>Start Auto-Detect</b> — when a fiducial is found, the nozzle automatically jogs once by the detected offset to center over it.

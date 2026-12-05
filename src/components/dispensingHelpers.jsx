@@ -71,6 +71,143 @@ export function parsePnpCsv(text, filename = '') {
   }).filter(Boolean);
 }
 
+/**
+ * Parse a Marlin/Printrbot `.ldp` solder-paste dispensing file to extract exact
+ * RefDes -> pad coordinates and pad area (ignores machine G-code commands).
+ * Returns { components, ldpMap, padCount }.
+ */
+export function parseLdpFile(text, filename = '') {
+  if (!text) return { components: [], ldpMap: new Map(), padCount: 0 };
+  const fn = filename.toLowerCase();
+  const side = fn.includes('bot') || fn.includes('back') || fn.includes('-b.') || fn.includes('_b.') ? 'bottom' : 'top';
+  const lines = text.split(/\r?\n/);
+
+  const ldpMap = new Map();
+  let current = null; // { id, padNum, x, y, areaMm2 }
+  let padCount = 0;
+
+  const commitCurrent = () => {
+    if (!current || !current.id || !Number.isFinite(current.x) || !Number.isFinite(current.y)) return;
+    const key = current.id.toUpperCase();
+    const estSide = current.areaMm2 > 0 ? Math.max(0.4, Math.sqrt(current.areaMm2)) : 0.7;
+    if (!ldpMap.has(key)) ldpMap.set(key, []);
+    ldpMap.get(key).push({
+      id: current.id,
+      padNum: current.padNum,
+      x: current.x,
+      y: current.y,
+      width: estSide,
+      height: estSide,
+      areaMm2: current.areaMm2 || 0,
+      side,
+    });
+    padCount++;
+  };
+
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    const compMatch = line.match(/\(\s*--\s*component\s+([^,\s)]+)\s*,\s*pad\s+(\d+)\s*--\s*\)/i);
+    if (compMatch) {
+      commitCurrent();
+      current = { id: compMatch[1].trim(), padNum: parseInt(compMatch[2], 10), x: null, y: null, areaMm2: 0 };
+      continue;
+    }
+
+    if (!current) continue;
+
+    if (/^G[01]\b/i.test(line) && current.x === null) {
+      const xm = line.match(/\bX(-?\d+(?:\.\d+)?)/i);
+      const ym = line.match(/\bY(-?\d+(?:\.\d+)?)/i);
+      if (xm && ym) {
+        current.x = parseFloat(xm[1]);
+        current.y = parseFloat(ym[1]);
+      }
+      continue;
+    }
+
+    const areaMatch = line.match(/area\s+(\d+(?:\.\d+)?)\s*mm\^?2/i);
+    if (areaMatch) {
+      current.areaMm2 = parseFloat(areaMatch[1]) || 0;
+    }
+  }
+  commitCurrent();
+
+  const components = [];
+  for (const [key, ldpPads] of ldpMap.entries()) {
+    const bbox = computePadsBoundingBox(ldpPads, { purpose: 'outline' });
+    if (!bbox) continue;
+    let rotation = 0;
+    if (ldpPads.length === 2) {
+      const dx = Math.abs(ldpPads[0].x - ldpPads[1].x);
+      const dy = Math.abs(ldpPads[0].y - ldpPads[1].y);
+      if (dy > dx * 1.5) rotation = 90;
+    }
+    components.push({
+      id: ldpPads[0].id || key,
+      componentIdentifier: ldpPads[0].id || key,
+      x: bbox.x,
+      y: bbox.y,
+      width: bbox.width,
+      height: bbox.height,
+      rotation,
+      side,
+      pkg: '',
+      val: 'LDP',
+      memberPads: ldpPads,
+      padCount: ldpPads.length,
+      sizeSource: 'ldp',
+      centerMethod: 'ldp',
+    });
+  }
+
+  return { components, ldpMap, padCount };
+}
+
+/**
+ * Lock Gerber pads to components using exact `.ldp` pad coordinates so neighbors
+ * never steal each other's pads. Falls back to `.ldp` pad if no Gerber pad is within tolerance.
+ */
+export function matchGerberPadsToLdp(ldpMap, gerberPads, offsetX = 0, offsetY = 0, flipY = false, tolMm = 0.65) {
+  const result = new Map();
+  if (!ldpMap || ldpMap.size === 0) return result;
+  const claimed = new Set();
+
+  for (const [key, ldpPads] of ldpMap.entries()) {
+    const matched = [];
+    for (const lp of ldpPads) {
+      const tx = lp.x + offsetX;
+      const ty = (flipY ? -lp.y : lp.y) + offsetY;
+      let bestIdx = -1;
+      let bestDist = tolMm;
+      if (Array.isArray(gerberPads)) {
+        for (let i = 0; i < gerberPads.length; i++) {
+          if (claimed.has(i)) continue;
+          const gp = gerberPads[i];
+          if (!gp || typeof gp.x !== 'number' || typeof gp.y !== 'number') continue;
+          if (gp.side && lp.side && gp.side !== lp.side && gp.side !== 'all') continue;
+          const d = Math.hypot(gp.x - tx, gp.y - ty);
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+          }
+        }
+      }
+      if (bestIdx >= 0) {
+        claimed.add(bestIdx);
+        matched.push(gerberPads[bestIdx]);
+      } else {
+        matched.push({ ...lp, x: tx, y: ty });
+      }
+    }
+    if (matched.length > 0) {
+      result.set(key, matched);
+    }
+  }
+  return result;
+}
+
 export function detectDnpComponents(comps) {
   const dnpKeywords = ['dnp', 'do not place', 'no fit', 'not fit', 'nf', 'nc', 'nm', 'x'];
   return new Set(comps.filter(c => {
